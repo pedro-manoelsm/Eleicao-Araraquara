@@ -149,10 +149,13 @@ class TestPipelineEleicoesAraraquara(unittest.TestCase):
             self.assertIn("@media (max-width: 768px)", html_texto)
             self.assertIn("togglePanelMinimize()", html_texto)
 
-            # Trava geográfica no Estado de São Paulo (maxBounds + minZoom)
+            # Trava geográfica no Estado de São Paulo (maxBounds + minZoom responsivo)
             self.assertIn(f"[[{SP_MIN_LAT}, {SP_MIN_LON}], [{SP_MAX_LAT}, {SP_MAX_LON}]]", html_texto)
             self.assertIn("maxBoundsViscosity = 1.0", html_texto)
-            self.assertIn(f"map.setMinZoom({MIN_ZOOM_SP})", html_texto)
+            self.assertIn(f"Math.max({MIN_ZOOM_SP}, map.getBoundsZoom(boundsSP, true))", html_texto)
+            # Verifica que o script do mapa está dentro de <body> (HTML5 válido para WebViews mobile)
+            self.assertLess(html_texto.rfind("</script>"), html_texto.rfind("</body>"))
+            self.assertIn("height: 100dvh !important;", html_texto)
 
             self.assertTrue(csv_out.exists())
             df_csv = pd.read_csv(csv_out, sep=";", encoding="utf-8-sig")

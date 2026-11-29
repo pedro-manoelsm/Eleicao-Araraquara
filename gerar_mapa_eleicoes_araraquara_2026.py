@@ -1102,6 +1102,27 @@ def _otimizar_html_para_producao(html_bruto: str) -> str:
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='16' height='32' fill='%23b2182b'/%3E%3Crect x='16' width='16' height='32' fill='%232166ac'/%3E%3C/svg%3E" />
     """
     html_limpo = html_limpo.replace("<head>", "<head>" + meta_producao, 1)
+
+    # Fallback síncrono automático de CDN do Leaflet caso jsdelivr falhe na rede móvel
+    html_limpo = html_limpo.replace(
+        '<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.3/dist/leaflet.js"></script>',
+        '<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.3/dist/leaflet.js"></script>\n'
+        '    <script>if(typeof window.L==="undefined"){document.write(\'<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"><\\/script>\');}</script>',
+        1,
+    )
+    html_limpo = html_limpo.replace(
+        '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.3/dist/leaflet.css"/>',
+        '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.3/dist/leaflet.css" '
+        'onerror="this.onerror=null;this.href=\'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css\'"/>',
+        1,
+    )
+
+    # Corrige HTML inválido gerado pelo Folium (que coloca o <script> do mapa DEPOIS de </body>,
+    # fazendo alguns navegadores/WebViews mobile ignorarem o script de criação do mapa)
+    if "</body>" in html_limpo and "</html>" in html_limpo:
+        html_limpo = html_limpo.replace("</body>", "", 1)
+        html_limpo = html_limpo.replace("</html>", "\n</body>\n</html>", 1)
+
     return html_limpo
 
 
@@ -1391,6 +1412,44 @@ def gerar_mapa_interativo(
     <style>
         *, *::before, *::after {{
             box-sizing: border-box;
+        }}
+        html, body {{
+            width: 100% !important;
+            height: 100% !important;
+            min-height: 100vh !important;
+            min-height: 100dvh !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            overflow: hidden !important;
+            background-color: #0f172a;
+        }}
+        .folium-map {{
+            position: fixed !important;
+            top: 0 !important;
+            left: 0 !important;
+            right: 0 !important;
+            bottom: 0 !important;
+            width: 100vw !important;
+            height: 100vh !important;
+            height: 100dvh !important;
+            z-index: 1 !important;
+        }}
+        .ara-webview-warning {{
+            display: none;
+            position: fixed;
+            top: 16px;
+            left: 16px;
+            right: 16px;
+            z-index: 2000;
+            background: #fffbeb;
+            color: #78350f;
+            border: 1px solid #f59e0b;
+            border-radius: 4px;
+            padding: 12px 14px;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            font-size: 13px;
+            line-height: 1.4;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.3);
         }}
         .ara-panel {{
             position: fixed;
@@ -1738,7 +1797,7 @@ def gerar_mapa_interativo(
                 bottom: calc(8px + env(safe-area-inset-bottom, 0px));
                 width: auto;
                 max-width: none;
-                max-height: 48vh;
+                max-height: 42vh;
             }}
             .ara-panel.minimized {{
                 max-height: none;
@@ -1766,6 +1825,17 @@ def gerar_mapa_interativo(
             }}
         }}
     </style>
+
+    <noscript>
+        <div class="ara-webview-warning" style="display:block;">
+            <strong>Mapa bloqueado pelo visualizador de arquivos do celular.</strong><br>
+            O aplicativo que abriu este arquivo desativou scripts. Toque no menu <strong>(⋮)</strong> ou <strong>Compartilhar</strong> e escolha <strong>Abrir no navegador (Chrome / Safari)</strong>, ou acesse pelo link hospedado.
+        </div>
+    </noscript>
+    <div class="ara-webview-warning" id="araWebviewWarning">
+        <strong>Não foi possível carregar o motor do mapa neste visualizador.</strong><br>
+        Se você abriu o arquivo pelo WhatsApp ou Gerenciador de Arquivos, toque em <strong>(⋮) → Abrir no Chrome / Safari</strong> ou verifique sua conexão com a internet.
+    </div>
 
     <div class="ara-panel" id="araDashboard">
         <div class="ara-header">
@@ -1963,8 +2033,8 @@ def gerar_mapa_interativo(
             const panel = document.getElementById("araDashboard");
             const minimized = panel && panel.classList.contains("minimized");
             if (isMobileView()) {{
-                const bottomPad = minimized ? 70 : Math.round(window.innerHeight * 0.48) + 16;
-                return {{ paddingTopLeft: [16, 64], paddingBottomRight: [16, bottomPad] }};
+                const bottomPad = minimized ? 64 : Math.round(window.innerHeight * 0.42) + 14;
+                return {{ paddingTopLeft: [14, 62], paddingBottomRight: [14, bottomPad] }};
             }}
             const leftPad = minimized ? 60 : 400;
             return {{ paddingTopLeft: [leftPad, extraZoomMargin], paddingBottomRight: [extraZoomMargin, extraZoomMargin] }};
@@ -1982,18 +2052,27 @@ def gerar_mapa_interativo(
             const btn = document.getElementById("btnTogglePanel");
             const minimized = panel.classList.toggle("minimized");
             btn.textContent = minimized ? "Expandir" : "Minimizar";
+            const map = getMapInstance();
+            if (map) setTimeout(function() {{ map.invalidateSize(true); }}, 150);
         }}
 
-        function focusManchaUrbana() {{
+        function focusManchaUrbana(animar = true) {{
             const map = getMapInstance();
             if (!map) return;
+            map.invalidateSize(false);
             setActiveFocusBtn("btnUrban");
             const pad = getFitPadding(20);
-            map.flyToBounds([[-21.842, -48.215], [-21.720, -48.122]], {{
+            const opts = {{
                 paddingTopLeft: pad.paddingTopLeft,
                 paddingBottomRight: pad.paddingBottomRight,
-                duration: 0.6
-            }});
+                animate: animar,
+                duration: 0.55
+            }};
+            if (animar) {{
+                map.flyToBounds([[-21.842, -48.215], [-21.720, -48.122]], opts);
+            }} else {{
+                map.fitBounds([[-21.842, -48.215], [-21.720, -48.122]], opts);
+            }}
         }}
 
         function focusMunicipioCompleto() {{
@@ -2316,15 +2395,20 @@ def gerar_mapa_interativo(
 
         function initStateBoundsLock() {{
             const map = getMapInstance();
-            if (!map) return;
+            if (!map || typeof L === "undefined") return;
+            map.invalidateSize(false);
             const boundsSP = L.latLngBounds(SP_BOUNDS);
+            // Garante que em telas verticais altas de celular o minZoom nunca deixe
+            // a caixa de SP menor que a altura da tela (evitando conflito com maxBounds)
+            const zoomMinimoTela = Math.max({MIN_ZOOM_SP}, map.getBoundsZoom(boundsSP, true));
+            map.setMinZoom(zoomMinimoTela);
+            map.setMaxZoom({MAX_ZOOM_MAPA});
             map.setMaxBounds(boundsSP);
             map.options.maxBoundsViscosity = 1.0;
-            map.setMinZoom({MIN_ZOOM_SP});
-            map.setMaxZoom({MAX_ZOOM_MAPA});
         }}
 
         document.addEventListener("DOMContentLoaded", function() {{
+            renderBairrosList();
             const tbody = document.getElementById("araBairrosList");
             if (tbody) {{
                 tbody.addEventListener("click", function(ev) {{
@@ -2343,11 +2427,40 @@ def gerar_mapa_interativo(
             }});
         }});
 
-        window.addEventListener("load", function() {{
+        function bootApplication() {{
+            const map = getMapInstance();
+            if (typeof window.L === "undefined" || !map) {{
+                const warn = document.getElementById("araWebviewWarning");
+                if (warn) warn.style.display = "block";
+                return;
+            }}
+            map.invalidateSize(true);
             initStateBoundsLock();
             bindGeoJsonInteractions();
             renderBairrosList();
-            setTimeout(focusManchaUrbana, 200);
+            focusManchaUrbana(false);
+            setTimeout(function() {{
+                map.invalidateSize(true);
+                focusManchaUrbana(false);
+            }}, 350);
+        }}
+
+        window.addEventListener("load", bootApplication);
+        window.addEventListener("resize", function() {{
+            const map = getMapInstance();
+            if (map) {{
+                map.invalidateSize(false);
+                initStateBoundsLock();
+            }}
+        }});
+        window.addEventListener("orientationchange", function() {{
+            setTimeout(function() {{
+                const map = getMapInstance();
+                if (map) {{
+                    map.invalidateSize(true);
+                    initStateBoundsLock();
+                }}
+            }}, 250);
         }});
     </script>
     """
