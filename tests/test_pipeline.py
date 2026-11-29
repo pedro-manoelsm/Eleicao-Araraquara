@@ -127,9 +127,19 @@ class TestPipelineEleicoesAraraquara(unittest.TestCase):
             self.assertEqual(int(gdf["Votos_Outros_T1"].sum()), 11724)
             self.assertEqual(int(gdf["Diferenca_Votos_T1"].sum()), -1251)
             self.assertEqual(int(gdf["Virada_Votos"].sum()), 6732)
+            # Validação de Eleitorado, Comparecimento e Abstenção oficial do TSE
+            self.assertEqual(int(gdf["Eleitores_Aptos_T2"].sum()), 170293)
+            self.assertEqual(int(gdf["Comparecimento_T2"].sum()), 137611)
+            self.assertEqual(int(gdf["Abstencao_T2"].sum()), 32682)
+            self.assertEqual(int(gdf["Eleitores_Aptos_T1"].sum()), 170310)
+            self.assertEqual(int(gdf["Abstencao_T1"].sum()), 37117)
 
             self.assertTrue(html_out.exists())
             html_texto = html_out.read_text(encoding="utf-8")
+            self.assertIn("254.508", html_texto)
+            self.assertIn("32.682 (19.19%)", html_texto)
+            self.assertIn("buildBairroPopupHtml", html_texto)
+            self.assertIn("Abstenção nas seções do bairro (2ºT)", html_texto)
 
             # Metadados de hospedagem e otimização de payload (sem bibliotecas mortas)
             self.assertIn('<html lang="pt-BR">', html_texto)

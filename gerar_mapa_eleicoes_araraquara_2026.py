@@ -60,6 +60,10 @@ NR_FLAVIO = 22
 NR_BRANCO = 95
 NR_NULO = 96
 
+# População oficial de Araraquara segundo o IBGE (Estimativa 2026 e Censo Demográfico 2022)
+POPULACAO_IBGE_EST_2026 = 254508
+POPULACAO_IBGE_CENSO_2022 = 242228
+
 # Centro da mancha urbana de Araraquara para enquadramento inicial
 LAT_ARARAQUARA = -21.7860
 LON_ARARAQUARA = -48.1660
@@ -685,6 +689,58 @@ def calcular_metricas_eleitorais(df: pd.DataFrame) -> pd.DataFrame:
             resultado["Diferenca_Percentual"] - resultado["Diferenca_Percentual_T1"]
         ).round(2)
 
+    # Métricas de Eleitorado Apto, Comparecimento e Abstenção (2º Turno e 1º Turno)
+    if "Eleitores_Aptos_T2" in resultado.columns:
+        brancos_t2 = resultado.get("Votos_Brancos_T2", 0)
+        nulos_t2 = resultado.get("Votos_Nulos_T2", 0)
+        resultado["Comparecimento_T2"] = (
+            resultado["Votos_Lula"] + resultado["Votos_Flavio"] + brancos_t2 + nulos_t2
+        )
+        resultado["Abstencao_T2"] = (
+            resultado["Eleitores_Aptos_T2"] - resultado["Comparecimento_T2"]
+        ).clip(lower=0)
+        aptos_t2_seg = resultado["Eleitores_Aptos_T2"].where(resultado["Eleitores_Aptos_T2"] > 0)
+        resultado["Perc_Comparecimento_T2"] = (
+            ((resultado["Comparecimento_T2"] / aptos_t2_seg) * 100.0)
+            .fillna(0.0)
+            .astype(float)
+            .round(2)
+        )
+        resultado["Perc_Abstencao_T2"] = (
+            ((resultado["Abstencao_T2"] / aptos_t2_seg) * 100.0)
+            .fillna(0.0)
+            .astype(float)
+            .round(2)
+        )
+
+    if "Eleitores_Aptos_T1" in resultado.columns and "Votos_Lula_T1" in resultado.columns:
+        outros_t1 = resultado.get("Votos_Outros_T1", 0)
+        brancos_t1 = resultado.get("Votos_Brancos_T1", 0)
+        nulos_t1 = resultado.get("Votos_Nulos_T1", 0)
+        resultado["Comparecimento_T1"] = (
+            resultado["Votos_Lula_T1"]
+            + resultado["Votos_Flavio_T1"]
+            + outros_t1
+            + brancos_t1
+            + nulos_t1
+        )
+        resultado["Abstencao_T1"] = (
+            resultado["Eleitores_Aptos_T1"] - resultado["Comparecimento_T1"]
+        ).clip(lower=0)
+        aptos_t1_seg = resultado["Eleitores_Aptos_T1"].where(resultado["Eleitores_Aptos_T1"] > 0)
+        resultado["Perc_Comparecimento_T1"] = (
+            ((resultado["Comparecimento_T1"] / aptos_t1_seg) * 100.0)
+            .fillna(0.0)
+            .astype(float)
+            .round(2)
+        )
+        resultado["Perc_Abstencao_T1"] = (
+            ((resultado["Abstencao_T1"] / aptos_t1_seg) * 100.0)
+            .fillna(0.0)
+            .astype(float)
+            .round(2)
+        )
+
     return resultado
 
 
@@ -697,19 +753,48 @@ def cruzar_votos_com_locais(df_secoes: pd.DataFrame, caminho_locais: Path) -> pd
     df_locais = pd.read_csv(caminho_locais, sep=";", encoding="latin1")
 
     mask_mun = df_locais["NM_MUNICIPIO"].apply(padronizar_texto) == MUNICIPIO_ALVO
-    df_loc_ara = df_locais[mask_mun].copy()
-    if "NR_TURNO" in df_loc_ara.columns:
-        df_loc_t2 = df_loc_ara[pd.to_numeric(df_loc_ara["NR_TURNO"], errors="coerce") == TURNO_ALVO]
+    df_loc_ara_all = df_locais[mask_mun].copy()
+    col_aptos = (
+        "QT_ELEITOR_ELEICAO_FEDERAL"
+        if "QT_ELEITOR_ELEICAO_FEDERAL" in df_loc_ara_all.columns
+        else ("QT_ELEITOR_SECAO" if "QT_ELEITOR_SECAO" in df_loc_ara_all.columns else None)
+    )
+
+    # Extrai eleitores aptos no 1º Turno por Zona e Seção (quando disponível)
+    df_aptos_t1 = None
+    if "NR_TURNO" in df_loc_ara_all.columns and col_aptos:
+        loc_t1 = df_loc_ara_all[pd.to_numeric(df_loc_ara_all["NR_TURNO"], errors="coerce") == 1].copy()
+        if not loc_t1.empty:
+            loc_t1["Eleitores_Aptos_T1"] = pd.to_numeric(loc_t1[col_aptos], errors="coerce").fillna(0).astype(int)
+            df_aptos_t1 = loc_t1[["NR_ZONA", "NR_SECAO", "Eleitores_Aptos_T1"]].drop_duplicates(
+                subset=["NR_ZONA", "NR_SECAO"]
+            )
+
+    df_loc_ara = df_loc_ara_all
+    if "NR_TURNO" in df_loc_ara_all.columns:
+        df_loc_t2 = df_loc_ara_all[pd.to_numeric(df_loc_ara_all["NR_TURNO"], errors="coerce") == TURNO_ALVO].copy()
         if not df_loc_t2.empty:
             df_loc_ara = df_loc_t2
 
-    colunas_interesse = ["NR_ZONA", "NR_SECAO", "NM_BAIRRO"]
+    if col_aptos:
+        df_loc_ara["Eleitores_Aptos_T2"] = pd.to_numeric(df_loc_ara[col_aptos], errors="coerce").fillna(0).astype(int)
+    else:
+        df_loc_ara["Eleitores_Aptos_T2"] = 0
+
+    colunas_interesse = ["NR_ZONA", "NR_SECAO", "NM_BAIRRO", "Eleitores_Aptos_T2"]
     for col_extra in ["NM_LOCAL_VOTACAO", "DS_ENDERECO", "NR_LATITUDE", "NR_LONGITUDE"]:
         if col_extra in df_loc_ara.columns:
             colunas_interesse.append(col_extra)
 
     df_loc_unico = df_loc_ara[colunas_interesse].drop_duplicates(subset=["NR_ZONA", "NR_SECAO"]).copy()
     df_merged = pd.merge(df_secoes, df_loc_unico, on=["NR_ZONA", "NR_SECAO"], how="left")
+    if df_aptos_t1 is not None:
+        df_merged = pd.merge(df_merged, df_aptos_t1, on=["NR_ZONA", "NR_SECAO"], how="left")
+    else:
+        df_merged["Eleitores_Aptos_T1"] = df_merged["Eleitores_Aptos_T2"]
+
+    df_merged["Eleitores_Aptos_T2"] = df_merged["Eleitores_Aptos_T2"].fillna(0).astype(int)
+    df_merged["Eleitores_Aptos_T1"] = df_merged["Eleitores_Aptos_T1"].fillna(0).astype(int)
 
     secoes_sem_bairro = df_merged["NM_BAIRRO"].isna().sum()
     if secoes_sem_bairro > 0:
@@ -753,6 +838,8 @@ def cruzar_votos_com_locais(df_secoes: pd.DataFrame, caminho_locais: Path) -> pd
             Votos_Outros_T1=("Votos_Outros_T1", "sum"),
             Votos_Brancos_T1=("Votos_Brancos_T1", "sum"),
             Votos_Nulos_T1=("Votos_Nulos_T1", "sum"),
+            Eleitores_Aptos_T2=("Eleitores_Aptos_T2", "sum"),
+            Eleitores_Aptos_T1=("Eleitores_Aptos_T1", "sum"),
         )
     )
 
@@ -899,6 +986,8 @@ def unir_dados_malha_geografica(
         ("Votos_Outros_T1", 0),
         ("Votos_Brancos_T1", 0),
         ("Votos_Nulos_T1", 0),
+        ("Eleitores_Aptos_T2", 0),
+        ("Eleitores_Aptos_T1", 0),
     ]:
         if col_opt not in df_bairros.columns:
             df_bairros[col_opt] = default_val
@@ -923,6 +1012,8 @@ def unir_dados_malha_geografica(
             Votos_Outros_T1=("Votos_Outros_T1", "sum"),
             Votos_Brancos_T1=("Votos_Brancos_T1", "sum"),
             Votos_Nulos_T1=("Votos_Nulos_T1", "sum"),
+            Eleitores_Aptos_T2=("Eleitores_Aptos_T2", "sum"),
+            Eleitores_Aptos_T1=("Eleitores_Aptos_T1", "sum"),
         )
     )
     df_agrupado_geo = calcular_metricas_eleitorais(df_agrupado_geo)
@@ -1001,7 +1092,16 @@ def unir_dados_malha_geografica(
             f"(Saldo: {s_vv}{vv:,} votos)".replace(",", ".")
         )
 
+    def _formatar_abstencao(row: pd.Series) -> str:
+        aptos = int(row.get("Eleitores_Aptos_T2", 0) or 0)
+        if aptos <= 0:
+            return "N/A"
+        abst = int(row.get("Abstencao_T2", 0) or 0)
+        p_abst = float(row.get("Perc_Abstencao_T2", 0.0) or 0.0)
+        return f"{abst:,} de {aptos:,} aptos ({p_abst:.2f}%)".replace(",", ".")
+
     gdf_final["Diferenca_Label"] = gdf_final.apply(_formatar_diferenca, axis=1)
+    gdf_final["Abstencao_Label"] = gdf_final.apply(_formatar_abstencao, axis=1)
     gdf_final["Turno1_Label"] = gdf_final.apply(_formatar_t1, axis=1)
     gdf_final["Virada_Label"] = gdf_final.apply(_formatar_virada, axis=1)
 
@@ -1220,6 +1320,7 @@ def gerar_mapa_interativo(
         "Lula_Label",
         "Flavio_Label",
         "Diferenca_Label",
+        "Abstencao_Label",
         "Turno1_Label",
         "Virada_Label",
     ]
@@ -1231,6 +1332,7 @@ def gerar_mapa_interativo(
             "Lula (2ºT):",
             "Flávio Bolsonaro (2ºT):",
             "Diferença (2ºT):",
+            "Abstenção (2ºT):",
             "1º Turno:",
             "Evolução (1º→2ºT):",
         ],
@@ -1274,6 +1376,11 @@ def gerar_mapa_interativo(
     t2_flavio = int(gdf_final["Votos_Flavio"].fillna(0).sum())
     t2_brancos = int(gdf_final.get("Votos_Brancos_T2", pd.Series([0])).fillna(0).sum())
     t2_nulos = int(gdf_final.get("Votos_Nulos_T2", pd.Series([0])).fillna(0).sum())
+    t2_aptos = int(gdf_final.get("Eleitores_Aptos_T2", pd.Series([0])).fillna(0).sum())
+    t2_comparec = t2_lula + t2_flavio + t2_brancos + t2_nulos
+    t2_abstencao = max(0, t2_aptos - t2_comparec)
+    t2_perc_comparec = round((t2_comparec / t2_aptos) * 100.0, 2) if t2_aptos else 0.0
+    t2_perc_abstencao = round((t2_abstencao / t2_aptos) * 100.0, 2) if t2_aptos else 0.0
     t2_validos = t2_lula + t2_flavio
     t2_perc_lula = round((t2_lula / t2_validos) * 100.0, 2) if t2_validos else 0.0
     t2_perc_flavio = round((t2_flavio / t2_validos) * 100.0, 2) if t2_validos else 0.0
@@ -1285,12 +1392,23 @@ def gerar_mapa_interativo(
     t1_outros = int(gdf_final.get("Votos_Outros_T1", pd.Series([0])).fillna(0).sum())
     t1_brancos = int(gdf_final.get("Votos_Brancos_T1", pd.Series([0])).fillna(0).sum())
     t1_nulos = int(gdf_final.get("Votos_Nulos_T1", pd.Series([0])).fillna(0).sum())
+    t1_aptos = int(gdf_final.get("Eleitores_Aptos_T1", pd.Series([0])).fillna(0).sum())
+    t1_comparec = t1_lula + t1_flavio + t1_outros + t1_brancos + t1_nulos
+    t1_abstencao = max(0, t1_aptos - t1_comparec)
+    t1_perc_comparec = round((t1_comparec / t1_aptos) * 100.0, 2) if t1_aptos else 0.0
+    t1_perc_abstencao = round((t1_abstencao / t1_aptos) * 100.0, 2) if t1_aptos else 0.0
     t1_validos = t1_lula + t1_flavio + t1_outros
     t1_perc_lula = round((t1_lula / t1_validos) * 100.0, 2) if t1_validos else 0.0
     t1_perc_flavio = round((t1_flavio / t1_validos) * 100.0, 2) if t1_validos else 0.0
     t1_perc_outros = round((t1_outros / t1_validos) * 100.0, 2) if t1_validos else 0.0
     t1_dif_votos = t1_lula - t1_flavio
     t1_dif_perc = round(t1_perc_lula - t1_perc_flavio, 2)
+
+    pop_ibge_fmt = f"{POPULACAO_IBGE_EST_2026:,}".replace(",", ".")
+    pop_censo_fmt = f"{POPULACAO_IBGE_CENSO_2022:,}".replace(",", ".")
+    perc_eleitorado_pop = round((t2_aptos / POPULACAO_IBGE_EST_2026) * 100.0, 1) if POPULACAO_IBGE_EST_2026 else 0.0
+    razao_abst_t2 = round(t2_abstencao / abs(t2_dif_votos), 1) if t2_dif_votos != 0 else 0.0
+    razao_abst_t1 = round(t1_abstencao / abs(t1_dif_votos), 1) if t1_dif_votos != 0 else 0.0
 
     bairros_js_data = []
     for _, r in gdf_final.iterrows():
@@ -1323,6 +1441,16 @@ def gerar_mapa_interativo(
                 "cresc_flavio": int(r.get("Crescimento_Flavio", 0) or 0),
                 "virada_votos": int(r.get("Virada_Votos", 0) or 0),
                 "virada_perc": float(r.get("Virada_Percentual", 0.0) or 0.0),
+                "aptos_t2": int(r.get("Eleitores_Aptos_T2", 0) or 0),
+                "comparec_t2": int(r.get("Comparecimento_T2", 0) or 0),
+                "abst_t2": int(r.get("Abstencao_T2", 0) or 0),
+                "perc_comparec_t2": float(r.get("Perc_Comparecimento_T2", 0.0) or 0.0),
+                "perc_abst_t2": float(r.get("Perc_Abstencao_T2", 0.0) or 0.0),
+                "aptos_t1": int(r.get("Eleitores_Aptos_T1", 0) or 0),
+                "comparec_t1": int(r.get("Comparecimento_T1", 0) or 0),
+                "abst_t1": int(r.get("Abstencao_T1", 0) or 0),
+                "perc_comparec_t1": float(r.get("Perc_Comparecimento_T1", 0.0) or 0.0),
+                "perc_abst_t1": float(r.get("Perc_Abstencao_T1", 0.0) or 0.0),
             }
         )
 
@@ -1353,6 +1481,12 @@ def gerar_mapa_interativo(
                 "dif_perc": t2_dif_perc,
                 "brancos": t2_brancos,
                 "nulos": t2_nulos,
+                "aptos": t2_aptos,
+                "comparecimento": t2_comparec,
+                "perc_comparecimento": t2_perc_comparec,
+                "abstencao": t2_abstencao,
+                "perc_abstencao": t2_perc_abstencao,
+                "razao_abst_dif": razao_abst_t2,
                 "limite_escala": limite_t2,
                 "legenda_titulo": "Diferença no 2º Turno (% Lula − % Flávio)",
             },
@@ -1369,6 +1503,12 @@ def gerar_mapa_interativo(
                 "dif_perc": t1_dif_perc,
                 "brancos": t1_brancos,
                 "nulos": t1_nulos,
+                "aptos": t1_aptos,
+                "comparecimento": t1_comparec,
+                "perc_comparecimento": t1_perc_comparec,
+                "abstencao": t1_abstencao,
+                "perc_abstencao": t1_perc_abstencao,
+                "razao_abst_dif": razao_abst_t1,
                 "limite_escala": limite_t1,
                 "legenda_titulo": "Diferença no 1º Turno (% Lula − % Flávio)",
             },
@@ -1385,6 +1525,12 @@ def gerar_mapa_interativo(
                 "dif_perc": round(t2_dif_perc - t1_dif_perc, 2),
                 "brancos": t2_brancos - t1_brancos,
                 "nulos": t2_nulos - t1_nulos,
+                "aptos": t2_aptos,
+                "comparecimento": t2_comparec - t1_comparec,
+                "perc_comparecimento": round(t2_perc_comparec - t1_perc_comparec, 2),
+                "abstencao": t2_abstencao - t1_abstencao,
+                "perc_abstencao": round(t2_perc_abstencao - t1_perc_abstencao, 2),
+                "razao_abst_dif": 0.0,
                 "limite_escala": limite_virada,
                 "legenda_titulo": "Variação da margem 1º → 2º Turno (p.p.)",
             },
@@ -1608,6 +1754,36 @@ def gerar_mapa_interativo(
             color: #71717a;
             font-variant-numeric: tabular-nums;
         }}
+        .ara-abstencao-box {{
+            margin-top: 8px;
+            padding: 7px 9px;
+            background: #fffbeb;
+            border: 1px solid #fde68a;
+            border-left: 3px solid #d97706;
+            border-radius: 3px;
+            font-variant-numeric: tabular-nums;
+        }}
+        .ara-pop-line {{
+            display: flex;
+            justify-content: space-between;
+            font-size: 10.5px;
+            color: #52525b;
+            padding-bottom: 4px;
+            margin-bottom: 4px;
+            border-bottom: 1px dashed #fcd34d;
+        }}
+        .ara-abst-main {{
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            font-size: 11.5px;
+            color: #78350f;
+        }}
+        .ara-abst-sub {{
+            font-size: 10px;
+            color: #92400e;
+            margin-top: 2px;
+        }}
         .ara-outros-note {{
             display: none;
             margin-top: 6px;
@@ -1797,7 +1973,15 @@ def gerar_mapa_interativo(
                 bottom: calc(8px + env(safe-area-inset-bottom, 0px));
                 width: auto;
                 max-width: none;
-                max-height: 42vh;
+                max-height: 44vh;
+            }}
+            .ara-panel-body {{
+                overflow-y: auto;
+                -webkit-overflow-scrolling: touch;
+            }}
+            .ara-table-wrap {{
+                overflow-y: visible;
+                flex: none;
             }}
             .ara-panel.minimized {{
                 max-height: none;
@@ -1888,6 +2072,20 @@ def gerar_mapa_interativo(
             <div class="ara-meta-row" id="araBrancosNulos">
                 <span>Brancos: {f"{t2_brancos:,}".replace(",", ".")}</span>
                 <span>Nulos: {f"{t2_nulos:,}".replace(",", ".")}</span>
+            </div>
+
+            <div class="ara-abstencao-box">
+                <div class="ara-pop-line" title="População IBGE: Estimativa 2026 ({pop_ibge_fmt} hab.) • Censo 2022 ({pop_censo_fmt} hab.)">
+                    <span>População (IBGE 2026): <strong>{pop_ibge_fmt}</strong></span>
+                    <span id="araAptosInfo">Aptos: <strong>{f"{t2_aptos:,}".replace(",", ".")}</strong> ({perc_eleitorado_pop:.1f}%)</span>
+                </div>
+                <div class="ara-abst-main">
+                    <span id="araAbstLabel"><strong>Abstenção (não votaram):</strong></span>
+                    <strong id="araAbstValue">{f"{t2_abstencao:,}".replace(",", ".")} ({t2_perc_abstencao:.2f}%)</strong>
+                </div>
+                <div class="ara-abst-sub" id="araAbstSub">
+                    Comparecimento: {f"{t2_comparec:,}".replace(",", ".")} ({t2_perc_comparec:.2f}%) • Abstenção equivale a {f"{razao_abst_t2:.1f}".replace(".", ",")}× a diferença
+                </div>
             </div>
 
             {bloco_outros_html}
@@ -2118,10 +2316,47 @@ def gerar_mapa_interativo(
             }});
         }}
 
+        function buildBairroPopupHtml(b) {{
+            if (!b) return "";
+            const corT2 = b.dif_votos_t2 >= 0 ? "#b2182b" : "#2166ac";
+            const sPctT2 = b.dif_perc_t2 > 0 ? "+" : "";
+            const varAbst = b.abst_t2 - b.abst_t1;
+            const sVarAbst = varAbst > 0 ? "+" : "";
+            const sufixoLoc = b.locais === 1 ? "local" : "locais";
+            return `
+                <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:11.5px;min-width:255px;max-width:295px;color:#18181b;line-height:1.4;font-variant-numeric:tabular-nums;">
+                    <div style="font-weight:700;font-size:12.5px;color:#18181b;">${{escHtml(b.nome)}}</div>
+                    <div style="color:#52525b;font-size:10.5px;margin-bottom:6px;">${{escHtml(b.zonas)}} • ${{b.secoes}} seções (${{b.locais}} ${{sufixoLoc}})</div>
+
+                    <div style="border-top:1px solid #e4e4e7;padding-top:5px;">
+                        <div style="font-weight:700;font-size:11px;color:#3f3f46;margin-bottom:2px;">2º Turno</div>
+                        <div>Lula: <strong>${{fmtInt(b.lula_t2)}}</strong> (${{b.perc_lula_t2.toFixed(2)}}%) · Flávio: <strong>${{fmtInt(b.flavio_t2)}}</strong> (${{b.perc_flavio_t2.toFixed(2)}}%)</div>
+                        <div>Diferença: <strong style="color:${{corT2}};">${{fmtInt(b.dif_votos_t2, true)}} votos (${{sPctT2}}${{b.dif_perc_t2.toFixed(2)}} p.p.)</strong></div>
+                    </div>
+
+                    <div style="margin-top:6px;padding:6px 8px;background:#fffbeb;border:1px solid #fde68a;border-left:3px solid #d97706;border-radius:3px;">
+                        <div style="font-weight:700;font-size:11px;color:#78350f;margin-bottom:2px;">Abstenção nas seções do bairro (2ºT)</div>
+                        <div style="color:#3f3f46;font-size:11px;">Esperados (aptos): <strong>${{fmtInt(b.aptos_t2)}}</strong> · Votaram: <strong>${{fmtInt(b.comparec_t2)}}</strong> (${{b.perc_comparec_t2.toFixed(1)}}%)</div>
+                        <div style="color:#78350f;font-size:11.5px;margin-top:2px;">Abstenção: <strong>${{fmtInt(b.abst_t2)}} eleitores (${{b.perc_abst_t2.toFixed(2)}}%)</strong></div>
+                    </div>
+
+                    <div style="border-top:1px solid #e4e4e7;padding-top:5px;margin-top:6px;color:#3f3f46;font-size:11px;">
+                        <div><strong>1º Turno:</strong> Lula ${{fmtInt(b.lula_t1)}} (${{b.perc_lula_t1.toFixed(1)}}%) × Flávio ${{fmtInt(b.flavio_t1)}} (${{b.perc_flavio_t1.toFixed(1)}}%) · Demais ${{fmtInt(b.outros_t1)}}</div>
+                        <div><strong>Abstenção 1ºT:</strong> ${{fmtInt(b.abst_t1)}} de ${{fmtInt(b.aptos_t1)}} (${{b.perc_abst_t1.toFixed(2)}}%) · Variação: ${{sVarAbst}}${{fmtInt(varAbst)}}</div>
+                    </div>
+                </div>
+            `;
+        }}
+
         function bindGeoJsonInteractions() {{
             const gj = getGeoJsonInstance();
             if (!gj) return;
             gj.eachLayer(layer => {{
+                const props = layer.feature && layer.feature.properties ? layer.feature.properties : {{}};
+                const b = MAPA_BAIRRO_POR_NOME[props.Bairro_Label];
+                if (b) {{
+                    layer.bindPopup(buildBairroPopupHtml(b), {{ maxWidth: 310 }});
+                }}
                 layer.on({{
                     mouseover: function(e) {{
                         applyLayerStyle(e.target, true);
@@ -2131,13 +2366,14 @@ def gerar_mapa_interativo(
                         applyLayerStyle(e.target, false);
                     }},
                     click: function(e) {{
-                        const props = e.target.feature && e.target.feature.properties ? e.target.feature.properties : {{}};
-                        if (props.Bairro_Label) {{
-                            bairroSelecionado = props.Bairro_Label;
+                        const p = e.target.feature && e.target.feature.properties ? e.target.feature.properties : {{}};
+                        if (p.Bairro_Label) {{
+                            bairroSelecionado = p.Bairro_Label;
                             refreshAllPolygonStyles();
                             renderBairrosList();
                             const row = document.querySelector('#araBairrosList tr.selected');
                             if (row) row.scrollIntoView({{ block: "nearest", behavior: "smooth" }});
+                            if (e.target.closeTooltip) e.target.closeTooltip();
                         }}
                     }}
                 }});
@@ -2174,6 +2410,12 @@ def gerar_mapa_interativo(
                 document.getElementById("araDiffLabel").textContent = "Saldo líquido (Lula − Flávio):";
                 document.getElementById("araBrancosNulos").innerHTML =
                     `<span>Variação Brancos: ${{fmtInt(info.brancos, true)}}</span><span>Variação Nulos: ${{fmtInt(info.nulos, true)}}</span>`;
+                document.getElementById("araAbstLabel").innerHTML = "<strong>Variação da abstenção:</strong>";
+                const sAbst = info.perc_abstencao >= 0 ? "+" : "";
+                document.getElementById("araAbstValue").textContent =
+                    fmtInt(info.abstencao, true) + " eleitores (" + sAbst + info.perc_abstencao.toFixed(2) + " p.p.)";
+                document.getElementById("araAbstSub").textContent =
+                    "Comparecimento no 2ºT variou em " + fmtInt(info.comparecimento, true) + " eleitores vs. 1ºT";
             }} else {{
                 document.getElementById("araLulaVotes").textContent = fmtInt(info.lula_votos);
                 document.getElementById("araLulaPct").textContent = info.lula_perc.toFixed(2) + "%";
@@ -2185,6 +2427,15 @@ def gerar_mapa_interativo(
                 document.getElementById("araDiffLabel").textContent = "Diferença (Lula − Flávio):";
                 document.getElementById("araBrancosNulos").innerHTML =
                     `<span>Brancos: ${{fmtInt(info.brancos)}}</span><span>Nulos: ${{fmtInt(info.nulos)}}</span>`;
+                const pctPop = ((info.aptos / {POPULACAO_IBGE_EST_2026}) * 100).toFixed(1);
+                document.getElementById("araAptosInfo").innerHTML =
+                    `Aptos: <strong>${{fmtInt(info.aptos)}}</strong> (${{pctPop}}%)`;
+                document.getElementById("araAbstLabel").innerHTML = "<strong>Abstenção (não votaram):</strong>";
+                document.getElementById("araAbstValue").textContent =
+                    fmtInt(info.abstencao) + " (" + info.perc_abstencao.toFixed(2) + "%)";
+                const razaoStr = info.razao_abst_dif.toFixed(1).replace(".", ",");
+                document.getElementById("araAbstSub").textContent =
+                    "Comparecimento: " + fmtInt(info.comparecimento) + " (" + info.perc_comparecimento.toFixed(2) + "%) • Equivale a " + razaoStr + "× a diferença";
             }}
 
             const diffEl = document.getElementById("araDiffValue");
@@ -2297,9 +2548,11 @@ def gerar_mapa_interativo(
                 gj.eachLayer(layer => {{
                     const p = layer.feature && layer.feature.properties ? layer.feature.properties : {{}};
                     if (p.Bairro_Label === nomeBairro) {{
-                        layer.openTooltip();
+                        if (layer.closeTooltip) layer.closeTooltip();
+                        if (layer.openPopup) layer.openPopup([b.lat, b.lon]);
                     }} else {{
-                        layer.closeTooltip();
+                        if (layer.closeTooltip) layer.closeTooltip();
+                        if (layer.closePopup) layer.closePopup();
                     }}
                 }});
             }}
@@ -2505,6 +2758,13 @@ def exportar_resumo_csv(
         "Diferenca_Percentual_T1",
         "Virada_Votos",
         "Virada_Percentual",
+        "Eleitores_Aptos_T2",
+        "Comparecimento_T2",
+        "Abstencao_T2",
+        "Perc_Abstencao_T2",
+        "Eleitores_Aptos_T1",
+        "Abstencao_T1",
+        "Perc_Abstencao_T1",
     ]
     colunas_csv = [c for c in colunas_base if c in gdf_final.columns]
     df_csv = (
