@@ -1262,9 +1262,42 @@ def gerar_mapa_interativo(
             font-size: 12px;
         }}
         .ara-header {{
-            padding: 12px 14px 10px 14px;
+            padding: 10px 14px;
             border-bottom: 1px solid #e4e4e7;
             background: #fafafa;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+        }}
+        .ara-toggle-panel-btn {{
+            background: #ffffff;
+            border: 1px solid #d4d4d8;
+            border-radius: 3px;
+            color: #3f3f46;
+            font-family: inherit;
+            font-size: 11px;
+            font-weight: 600;
+            padding: 3px 8px;
+            cursor: pointer;
+            white-space: nowrap;
+        }}
+        .ara-toggle-panel-btn:hover {{
+            background: #f4f4f5;
+        }}
+        .ara-panel-body {{
+            display: flex;
+            flex-direction: column;
+            flex: 1;
+            min-height: 0;
+            overflow: hidden;
+        }}
+        .ara-panel.minimized {{
+            bottom: auto;
+            height: auto;
+        }}
+        .ara-panel.minimized .ara-panel-body {{
+            display: none;
         }}
         .ara-title {{
             font-size: 14px;
@@ -1495,13 +1528,49 @@ def gerar_mapa_interativo(
             pointer-events: none;
             text-align: center;
         }}
+        @media (max-width: 768px) {{
+            .ara-panel {{
+                top: auto;
+                left: 8px;
+                right: 8px;
+                bottom: 8px;
+                width: auto;
+                max-width: none;
+                max-height: 48vh;
+            }}
+            .ara-panel.minimized {{
+                max-height: none;
+            }}
+            .ara-legend {{
+                bottom: auto;
+                top: 10px;
+                right: 10px;
+                width: 195px;
+                padding: 6px 9px;
+            }}
+            .ara-legend-title {{
+                font-size: 10px;
+                margin-bottom: 3px;
+            }}
+            .ara-legend-ticks {{
+                font-size: 9.5px;
+            }}
+            .ara-toolbar {{
+                flex-wrap: wrap;
+                gap: 4px;
+            }}
+        }}
     </style>
 
     <div class="ara-panel" id="araDashboard">
         <div class="ara-header">
-            <h1 class="ara-title">Araraquara (SP) — Eleição Presidencial 2026</h1>
-            <div class="ara-subtitle">Apuração por bairro ({len(gdf_final)} bairros • 66 locais de votação) • Fonte: TSE / IBGE</div>
+            <div>
+                <h1 class="ara-title">Araraquara (SP) — Eleição Presidencial 2026</h1>
+                <div class="ara-subtitle">Apuração por bairro ({len(gdf_final)} bairros • 66 locais) • Fonte: TSE / IBGE</div>
+            </div>
+            <button class="ara-toggle-panel-btn" id="btnTogglePanel" onclick="togglePanelMinimize()">Minimizar</button>
         </div>
+        <div class="ara-panel-body">
 
         <div class="ara-tabs">
             <button class="ara-tab-btn active" id="tab-t2" onclick="switchTurno('t2')">2º Turno</button>
@@ -1585,6 +1654,7 @@ def gerar_mapa_interativo(
                 <tbody id="araBairrosList"></tbody>
             </table>
         </div>
+        </div>
     </div>
 
     <div class="ara-legend">
@@ -1650,12 +1720,39 @@ def gerar_mapa_interativo(
             return window["{geojson_var}"];
         }}
 
+        function isMobileView() {{
+            return window.innerWidth <= 768;
+        }}
+
+        function getFitPadding(extraZoomMargin = 20) {{
+            const panel = document.getElementById("araDashboard");
+            const minimized = panel && panel.classList.contains("minimized");
+            if (isMobileView()) {{
+                const bottomPad = minimized ? 70 : Math.round(window.innerHeight * 0.48) + 16;
+                return {{ paddingTopLeft: [16, 64], paddingBottomRight: [16, bottomPad] }};
+            }}
+            const leftPad = minimized ? 60 : 390;
+            return {{ paddingTopLeft: [leftPad, extraZoomMargin], paddingBottomRight: [extraZoomMargin, extraZoomMargin] }};
+        }}
+
+        function togglePanelMinimize() {{
+            const panel = document.getElementById("araDashboard");
+            const btn = document.getElementById("btnTogglePanel");
+            const minimized = panel.classList.toggle("minimized");
+            btn.textContent = minimized ? "Expandir" : "Minimizar";
+        }}
+
         function focusManchaUrbana() {{
             const map = getMapInstance();
             if (!map) return;
             document.getElementById("btnUrban").classList.add("active");
             document.getElementById("btnFullMun").classList.remove("active");
-            map.flyToBounds([[-21.842, -48.215], [-21.720, -48.122]], {{ paddingTopLeft: [380, 20], duration: 0.6 }});
+            const pad = getFitPadding(20);
+            map.flyToBounds([[-21.842, -48.215], [-21.720, -48.122]], {{
+                paddingTopLeft: pad.paddingTopLeft,
+                paddingBottomRight: pad.paddingBottomRight,
+                duration: 0.6
+            }});
         }}
 
         function focusMunicipioCompleto() {{
@@ -1663,7 +1760,12 @@ def gerar_mapa_interativo(
             if (!map) return;
             document.getElementById("btnFullMun").classList.add("active");
             document.getElementById("btnUrban").classList.remove("active");
-            map.flyToBounds([[-21.965, -48.305], [-21.555, -48.060]], {{ paddingTopLeft: [380, 20], duration: 0.6 }});
+            const pad = getFitPadding(20);
+            map.flyToBounds([[-21.965, -48.305], [-21.555, -48.060]], {{
+                paddingTopLeft: pad.paddingTopLeft,
+                paddingBottomRight: pad.paddingBottomRight,
+                duration: 0.6
+            }});
         }}
 
         function switchTurno(modo) {{
@@ -1808,7 +1910,13 @@ def gerar_mapa_interativo(
             const gj = getGeoJsonInstance();
             const b = ARA_BAIRROS.find(x => x.nome === nomeBairro);
             if (!map || !b) return;
-            map.flyToBounds(b.bbox, {{ paddingTopLeft: [390, 40], paddingBottomRight: [40, 40], maxZoom: 15, duration: 0.6 }});
+            const pad = getFitPadding(40);
+            map.flyToBounds(b.bbox, {{
+                paddingTopLeft: pad.paddingTopLeft,
+                paddingBottomRight: pad.paddingBottomRight,
+                maxZoom: 15,
+                duration: 0.6
+            }});
             if (gj) {{
                 gj.eachLayer(layer => {{
                     const p = layer.feature && layer.feature.properties ? layer.feature.properties : {{}};

@@ -118,6 +118,8 @@ class TestPipelineEleicoesAraraquara(unittest.TestCase):
             self.assertNotIn("tile.openstreetmap.org", html_texto)
             self.assertIn("switchTurno('t1')", html_texto)
             self.assertIn("switchTurno('virada')", html_texto)
+            self.assertIn("@media (max-width: 768px)", html_texto)
+            self.assertIn("togglePanelMinimize()", html_texto)
 
             self.assertTrue(csv_out.exists())
             df_csv = pd.read_csv(csv_out, sep=";", encoding="utf-8-sig")
