@@ -99,6 +99,45 @@ MAPA_EQUIVALENCIA_BAIRROS: Dict[str, str] = {
     "DISTRITO DE BUENO DE ANDRADA": "BUENO DE ANDRADA",
 }
 
+# Endereços oficiais dos Cartórios Eleitorais de Araraquara (TRE-SP)
+ENDERECOS_CARTORIOS_ZE: Dict[int, str] = {
+    13: "Rua Itália (Rua 7), 1.673 – Centro",
+    385: "Alameda Paulista, 2.380 – Vila Xavier",
+}
+
+
+def formatar_cep(valor: Any) -> str:
+    """Formata código postal numérico (ex.: 14801405 -> '14801-405')."""
+    if pd.isna(valor) or valor is None:
+        return ""
+    digitos = re.sub(r"\D", "", str(valor).split(".")[0])
+    if len(digitos) == 7:
+        digitos = "0" + digitos
+    if len(digitos) == 8 and digitos != "00000000":
+        return f"{digitos[:5]}-{digitos[5:]}"
+    return ""
+
+
+def limpar_endereco(valor: Any) -> str:
+    """Normaliza espaços em endereços de locais de votação do TSE."""
+    if pd.isna(valor) or valor is None:
+        return ""
+    texto = re.sub(r"\s+", " ", str(valor).strip())
+    return "" if texto.upper() in ("NAN", "NONE", "S/E") else texto
+
+
+def formatar_enderecos_cartorio_ze(zonas_str: str) -> str:
+    """Retorna o(s) endereço(s) do(s) Cartório(s) Eleitoral(is) a partir de 'Zonas_Eleitorais'."""
+    if not zonas_str:
+        return ""
+    numeros = [int(n) for n in re.findall(r"(\d+)ª\s*ZE", str(zonas_str))]
+    partes = []
+    for z in numeros:
+        end_ze = ENDERECOS_CARTORIOS_ZE.get(z)
+        if end_ze:
+            partes.append(f"{z}ª ZE: {end_ze}" if len(numeros) > 1 else end_ze)
+    return " | ".join(partes)
+
 
 # ==============================================================================
 # 1. FUNÇÕES DE PADRONIZAÇÃO TEXTUAL E RECONCILIAÇÃO DE NOMES (FUZZY + DE-PARA)
@@ -782,7 +821,14 @@ def cruzar_votos_com_locais(df_secoes: pd.DataFrame, caminho_locais: Path) -> pd
         df_loc_ara["Eleitores_Aptos_T2"] = 0
 
     colunas_interesse = ["NR_ZONA", "NR_SECAO", "NM_BAIRRO", "Eleitores_Aptos_T2"]
-    for col_extra in ["NM_LOCAL_VOTACAO", "DS_ENDERECO", "NR_LATITUDE", "NR_LONGITUDE"]:
+    for col_extra in [
+        "NR_LOCAL_VOTACAO",
+        "NM_LOCAL_VOTACAO",
+        "DS_ENDERECO",
+        "NR_CEP",
+        "NR_LATITUDE",
+        "NR_LONGITUDE",
+    ]:
         if col_extra in df_loc_ara.columns:
             colunas_interesse.append(col_extra)
 
@@ -811,6 +857,81 @@ def cruzar_votos_com_locais(df_secoes: pd.DataFrame, caminho_locais: Path) -> pd
     ]:
         if col_opt not in df_merged.columns:
             df_merged[col_opt] = 0
+
+    # Monta catálogo detalhado de locais e endereços exatos por bairro
+    locais_por_bairro: Dict[str, str] = {}
+    resumo_end_por_bairro: Dict[str, str] = {}
+    if "NM_LOCAL_VOTACAO" in df_merged.columns:
+        df_loc_b = df_merged.copy()
+        df_loc_b["_END_LIMPO"] = (
+            df_loc_b["DS_ENDERECO"].apply(limpar_endereco)
+            if "DS_ENDERECO" in df_loc_b.columns
+            else ""
+        )
+        df_loc_b["_CEP_FMT"] = (
+            df_loc_b["NR_CEP"].apply(formatar_cep)
+            if "NR_CEP" in df_loc_b.columns
+            else ""
+        )
+        grp_loc = (
+            df_loc_b.groupby(["NM_BAIRRO_PADRONIZADO", "NR_ZONA", "NM_LOCAL_VOTACAO"], as_index=False)
+            .agg(
+                endereco=("_END_LIMPO", "first"),
+                cep=("_CEP_FMT", "first"),
+                secoes=("NR_SECAO", "count"),
+                Votos_Lula=("Votos_Lula", "sum"),
+                Votos_Flavio=("Votos_Flavio", "sum"),
+                Votos_Brancos_T2=("Votos_Brancos_T2", "sum"),
+                Votos_Nulos_T2=("Votos_Nulos_T2", "sum"),
+                Eleitores_Aptos_T2=("Eleitores_Aptos_T2", "sum"),
+                Votos_Lula_T1=("Votos_Lula_T1", "sum"),
+                Votos_Flavio_T1=("Votos_Flavio_T1", "sum"),
+                Votos_Outros_T1=("Votos_Outros_T1", "sum"),
+            )
+            .sort_values(["NM_BAIRRO_PADRONIZADO", "NM_LOCAL_VOTACAO"])
+        )
+        grp_loc = calcular_metricas_eleitorais(grp_loc)
+
+        for bairro_pad, sub in grp_loc.groupby("NM_BAIRRO_PADRONIZADO"):
+            itens = []
+            textos_csv = []
+            for _, rl in sub.iterrows():
+                nome_l = str(rl["NM_LOCAL_VOTACAO"]).strip()
+                end_l = str(rl["endereco"]).strip()
+                cep_l = str(rl["cep"]).strip()
+                zona_int = int(rl["NR_ZONA"])
+                lula_2 = int(rl["Votos_Lula"])
+                flavio_2 = int(rl["Votos_Flavio"])
+                itens.append(
+                    {
+                        "nome": nome_l,
+                        "endereco": end_l,
+                        "cep": cep_l,
+                        "zona": f"{zona_int}ª ZE",
+                        "secoes": int(rl["secoes"]),
+                        "lula_t2": lula_2,
+                        "flavio_t2": flavio_2,
+                        "perc_lula_t2": float(rl["Perc_Lula"]),
+                        "perc_flavio_t2": float(rl["Perc_Flavio"]),
+                        "dif_votos_t2": int(rl["Diferenca_Votos"]),
+                        "lula_t1": int(rl["Votos_Lula_T1"]),
+                        "flavio_t1": int(rl["Votos_Flavio_T1"]),
+                        "outros_t1": int(rl["Votos_Outros_T1"]),
+                        "perc_lula_t1": float(rl["Perc_Lula_T1"]),
+                        "perc_flavio_t1": float(rl["Perc_Flavio_T1"]),
+                        "cresc_lula": int(rl["Crescimento_Lula"]),
+                        "cresc_flavio": int(rl["Crescimento_Flavio"]),
+                        "abst_t2": int(rl.get("Abstencao_T2", 0) or 0),
+                        "perc_abst_t2": float(rl.get("Perc_Abstencao_T2", 0.0) or 0.0),
+                    }
+                )
+                comp_cep = f", CEP {cep_l}" if cep_l else ""
+                comp_end = f" - {end_l}{comp_cep}" if end_l else ""
+                l2_fmt = f"{lula_2:,}".replace(",", ".")
+                f2_fmt = f"{flavio_2:,}".replace(",", ".")
+                textos_csv.append(f"{nome_l}{comp_end}: Lula {l2_fmt} x Flávio {f2_fmt}")
+            locais_por_bairro[str(bairro_pad)] = json.dumps(itens, ensure_ascii=False)
+            resumo_end_por_bairro[str(bairro_pad)] = "; ".join(textos_csv)
 
     df_bairros = (
         df_merged.groupby("NM_BAIRRO_PADRONIZADO", as_index=False)
@@ -842,6 +963,12 @@ def cruzar_votos_com_locais(df_secoes: pd.DataFrame, caminho_locais: Path) -> pd
             Eleitores_Aptos_T1=("Eleitores_Aptos_T1", "sum"),
         )
     )
+    df_bairros["Locais_Detalhados_JSON"] = (
+        df_bairros["NM_BAIRRO_PADRONIZADO"].map(locais_por_bairro).fillna("[]")
+    )
+    df_bairros["Locais_Enderecos"] = (
+        df_bairros["NM_BAIRRO_PADRONIZADO"].map(resumo_end_por_bairro).fillna("")
+    )
 
     df_bairros = calcular_metricas_eleitorais(df_bairros)
     logger.info("Total de bairros agregados no TSE: %d", len(df_bairros))
@@ -850,16 +977,28 @@ def cruzar_votos_com_locais(df_secoes: pd.DataFrame, caminho_locais: Path) -> pd
 
 def agregar_locais_votacao(df_secoes: pd.DataFrame, caminho_locais: Path) -> List[Dict[str, Any]]:
     """
-    Agrega os votos do 1º e 2º turnos por Escola / Local de Votação georreferenciado
-    para exibir a camada interativa de colégios eleitorais no mapa.
+    Agrega os votos do 1º e 2º turnos, abstenção e endereço exato por Escola / Local
+    de Votação para exibir a camada interativa de colégios eleitorais no mapa.
     """
     df_locais = pd.read_csv(caminho_locais, sep=";", encoding="latin1")
     mask_mun = df_locais["NM_MUNICIPIO"].apply(padronizar_texto) == MUNICIPIO_ALVO
     df_loc_ara = df_locais[mask_mun].copy()
     if "NR_TURNO" in df_loc_ara.columns:
-        df_loc_t2 = df_loc_ara[pd.to_numeric(df_loc_ara["NR_TURNO"], errors="coerce") == TURNO_ALVO]
+        df_loc_t2 = df_loc_ara[pd.to_numeric(df_loc_ara["NR_TURNO"], errors="coerce") == TURNO_ALVO].copy()
         if not df_loc_t2.empty:
             df_loc_ara = df_loc_t2
+
+    col_aptos = (
+        "QT_ELEITOR_ELEICAO_FEDERAL"
+        if "QT_ELEITOR_ELEICAO_FEDERAL" in df_loc_ara.columns
+        else ("QT_ELEITOR_SECAO" if "QT_ELEITOR_SECAO" in df_loc_ara.columns else None)
+    )
+    if col_aptos:
+        df_loc_ara["Eleitores_Aptos_T2"] = (
+            pd.to_numeric(df_loc_ara[col_aptos], errors="coerce").fillna(0).astype(int)
+        )
+    else:
+        df_loc_ara["Eleitores_Aptos_T2"] = 0
 
     df_loc_ara["LAT"] = pd.to_numeric(
         df_loc_ara["NR_LATITUDE"].astype(str).str.replace(",", "."), errors="coerce"
@@ -868,26 +1007,73 @@ def agregar_locais_votacao(df_secoes: pd.DataFrame, caminho_locais: Path) -> Lis
         df_loc_ara["NR_LONGITUDE"].astype(str).str.replace(",", "."), errors="coerce"
     )
 
-    cols = ["NR_ZONA", "NR_SECAO", "NR_LOCAL_VOTACAO", "NM_LOCAL_VOTACAO", "DS_ENDERECO", "NM_BAIRRO", "LAT", "LON"]
+    cols = [
+        "NR_ZONA",
+        "NR_SECAO",
+        "NR_LOCAL_VOTACAO",
+        "NM_LOCAL_VOTACAO",
+        "DS_ENDERECO",
+        "NR_CEP",
+        "NM_BAIRRO",
+        "Eleitores_Aptos_T2",
+        "LAT",
+        "LON",
+    ]
     cols_existentes = [c for c in cols if c in df_loc_ara.columns]
     df_loc_unico = df_loc_ara[cols_existentes].drop_duplicates(subset=["NR_ZONA", "NR_SECAO"])
 
     df_m = pd.merge(df_secoes, df_loc_unico, on=["NR_ZONA", "NR_SECAO"], how="left")
-    df_m = df_m[(df_m["LAT"] < -20.0) & (df_m["LON"] < -45.0)].copy()
+    df_m = df_m[df_m["NM_LOCAL_VOTACAO"].notna()].copy()
 
-    for col_opt in ["Votos_Lula_T1", "Votos_Flavio_T1", "Votos_Outros_T1"]:
+    # Imputa coordenadas aproximadas pelo bairro quando o TSE informa -1 / ausente
+    mask_coord_valida = (df_m["LAT"] < -20.0) & (df_m["LON"] < -45.0)
+    df_m["COORD_APROX"] = ~mask_coord_valida
+    if (~mask_coord_valida).any():
+        medias_bairro = (
+            df_m[mask_coord_valida]
+            .groupby("NM_BAIRRO")[["LAT", "LON"]]
+            .mean()
+            .to_dict(orient="index")
+        )
+        for idx in df_m[~mask_coord_valida].index:
+            b_nome = df_m.loc[idx, "NM_BAIRRO"]
+            ref = medias_bairro.get(b_nome)
+            if ref:
+                df_m.loc[idx, "LAT"] = ref["LAT"] + 0.0012
+                df_m.loc[idx, "LON"] = ref["LON"] + 0.0012
+            else:
+                df_m.loc[idx, "LAT"] = LAT_ARARAQUARA
+                df_m.loc[idx, "LON"] = LON_ARARAQUARA
+
+    for col_opt in [
+        "Votos_Brancos_T2",
+        "Votos_Nulos_T2",
+        "Eleitores_Aptos_T2",
+        "Votos_Lula_T1",
+        "Votos_Flavio_T1",
+        "Votos_Outros_T1",
+    ]:
         if col_opt not in df_m.columns:
             df_m[col_opt] = 0
+    if "NR_CEP" not in df_m.columns:
+        df_m["NR_CEP"] = ""
+    if "DS_ENDERECO" not in df_m.columns:
+        df_m["DS_ENDERECO"] = ""
 
     df_escolas = (
         df_m.groupby(["NR_ZONA", "NR_LOCAL_VOTACAO", "NM_LOCAL_VOTACAO", "NM_BAIRRO"], as_index=False)
         .agg(
             Endereco=("DS_ENDERECO", "first"),
+            CEP=("NR_CEP", "first"),
+            coord_aprox=("COORD_APROX", "any"),
             lat=("LAT", "mean"),
             lon=("LON", "mean"),
             secoes=("NR_SECAO", "count"),
             Votos_Lula=("Votos_Lula", "sum"),
             Votos_Flavio=("Votos_Flavio", "sum"),
+            Votos_Brancos_T2=("Votos_Brancos_T2", "sum"),
+            Votos_Nulos_T2=("Votos_Nulos_T2", "sum"),
+            Eleitores_Aptos_T2=("Eleitores_Aptos_T2", "sum"),
             Votos_Lula_T1=("Votos_Lula_T1", "sum"),
             Votos_Flavio_T1=("Votos_Flavio_T1", "sum"),
             Votos_Outros_T1=("Votos_Outros_T1", "sum"),
@@ -897,12 +1083,16 @@ def agregar_locais_votacao(df_secoes: pd.DataFrame, caminho_locais: Path) -> Lis
 
     escolas_lista: List[Dict[str, Any]] = []
     for _, r in df_escolas.iterrows():
+        zona_num = int(r["NR_ZONA"])
         escolas_lista.append(
             {
-                "nome": str(r["NM_LOCAL_VOTACAO"]),
-                "bairro": str(r["NM_BAIRRO"]),
-                "endereco": str(r.get("Endereco", "")),
-                "zona": f"{int(r['NR_ZONA'])}ª ZE",
+                "nome": str(r["NM_LOCAL_VOTACAO"]).strip(),
+                "bairro": str(r["NM_BAIRRO"]).strip(),
+                "endereco": limpar_endereco(r.get("Endereco", "")),
+                "cep": formatar_cep(r.get("CEP", "")),
+                "zona": f"{zona_num}ª ZE",
+                "endereco_ze": ENDERECOS_CARTORIOS_ZE.get(zona_num, ""),
+                "coord_aprox": bool(r.get("coord_aprox", False)),
                 "secoes": int(r["secoes"]),
                 "lat": round(float(r["lat"]), 5),
                 "lon": round(float(r["lon"]), 5),
@@ -912,6 +1102,10 @@ def agregar_locais_votacao(df_secoes: pd.DataFrame, caminho_locais: Path) -> Lis
                 "perc_flavio_t2": float(r["Perc_Flavio"]),
                 "dif_votos_t2": int(r["Diferenca_Votos"]),
                 "dif_perc_t2": float(r["Diferenca_Percentual"]),
+                "aptos_t2": int(r.get("Eleitores_Aptos_T2", 0) or 0),
+                "comparec_t2": int(r.get("Comparecimento_T2", 0) or 0),
+                "abst_t2": int(r.get("Abstencao_T2", 0) or 0),
+                "perc_abst_t2": float(r.get("Perc_Abstencao_T2", 0.0) or 0.0),
                 "lula_t1": int(r["Votos_Lula_T1"]),
                 "flavio_t1": int(r["Votos_Flavio_T1"]),
                 "outros_t1": int(r["Votos_Outros_T1"]),
@@ -979,6 +1173,8 @@ def unir_dados_malha_geografica(
     for col_opt, default_val in [
         ("Qtd_Locais", 1),
         ("Locais_Lista", ""),
+        ("Locais_Detalhados_JSON", "[]"),
+        ("Locais_Enderecos", ""),
         ("Votos_Brancos_T2", 0),
         ("Votos_Nulos_T2", 0),
         ("Votos_Lula_T1", 0),
@@ -992,6 +1188,21 @@ def unir_dados_malha_geografica(
         if col_opt not in df_bairros.columns:
             df_bairros[col_opt] = default_val
 
+    def _mesclar_locais_json(serie: pd.Series) -> str:
+        acumulados = []
+        vistos = set()
+        for val in serie.dropna():
+            try:
+                lista = json.loads(str(val))
+            except Exception:
+                lista = []
+            for item in lista:
+                chave = (item.get("zona"), item.get("nome"))
+                if chave not in vistos:
+                    vistos.add(chave)
+                    acumulados.append(item)
+        return json.dumps(acumulados, ensure_ascii=False)
+
     df_agrupado_geo = (
         df_bairros.groupby("CHAVE_JOIN_GEO", as_index=False)
         .agg(
@@ -1003,6 +1214,11 @@ def unir_dados_malha_geografica(
             Qtd_Secoes=("Qtd_Secoes", "sum"),
             Qtd_Locais=("Qtd_Locais", "sum"),
             Locais_Lista=("Locais_Lista", "first"),
+            Locais_Detalhados_JSON=("Locais_Detalhados_JSON", _mesclar_locais_json),
+            Locais_Enderecos=(
+                "Locais_Enderecos",
+                lambda s: "; ".join(v for v in s.dropna().astype(str) if v.strip()),
+            ),
             Votos_Lula=("Votos_Lula", "sum"),
             Votos_Flavio=("Votos_Flavio", "sum"),
             Votos_Brancos_T2=("Votos_Brancos_T2", "sum"),
@@ -1196,7 +1412,7 @@ def _otimizar_html_para_producao(html_bruto: str) -> str:
     <title>Eleições 2026 em Araraquara (SP) — Apuração por Bairro</title>
     <meta name="description" content="Mapa coroplético interativo da apuração presidencial de 2026 (1º e 2º turnos) por bairro e local de votação em Araraquara (SP). Fonte: TSE e IBGE." />
     <meta property="og:title" content="Eleições 2026 em Araraquara (SP) — Mapa Interativo por Bairro" />
-    <meta property="og:description" content="Compare os votos de Lula e Flávio Bolsonaro nos 45 bairros e 66 locais de votação de Araraquara (1º Turno, 2º Turno e Variação)." />
+    <meta property="og:description" content="Compare os votos de Lula e Flávio Bolsonaro nos 45 bairros e 67 locais de votação de Araraquara (1º Turno, 2º Turno e Variação)." />
     <meta property="og:type" content="website" />
     <meta property="og:locale" content="pt_BR" />
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='16' height='32' fill='%23b2182b'/%3E%3Crect x='16' width='16' height='32' fill='%232166ac'/%3E%3C/svg%3E" />
@@ -1413,13 +1629,20 @@ def gerar_mapa_interativo(
     bairros_js_data = []
     for _, r in gdf_final.iterrows():
         bounds = r.geometry.bounds  # (minx, miny, maxx, maxy)
+        zonas_str = str(r.get("Zonas_Eleitorais", "") or "")
+        try:
+            locais_det = json.loads(str(r.get("Locais_Detalhados_JSON", "[]") or "[]"))
+        except Exception:
+            locais_det = []
         bairros_js_data.append(
             {
                 "nome": str(r["Bairro_Label"]),
-                "zonas": str(r.get("Zonas_Eleitorais", "")),
+                "zonas": zonas_str,
+                "endereco_ze": formatar_enderecos_cartorio_ze(zonas_str),
                 "secoes": int(r.get("Qtd_Secoes", 0) or 0),
                 "locais": int(r.get("Qtd_Locais", 1) or 1),
                 "escolas": str(r.get("Locais_Lista", "")),
+                "locais_detalhados": locais_det,
                 "lat": float(r.get("centroid_lat", LAT_ARARAQUARA)),
                 "lon": float(r.get("centroid_lon", LON_ARARAQUARA)),
                 "bbox": [[round(bounds[1], 5), round(bounds[0], 5)], [round(bounds[3], 5), round(bounds[2], 5)]],
@@ -2110,7 +2333,7 @@ def gerar_mapa_interativo(
 
         <div class="ara-filter-bar">
             <div class="ara-search-box">
-                <input type="text" id="araSearchInput" class="ara-input" placeholder="Filtrar por bairro ou local..." autocomplete="off" oninput="onSearchInput()">
+                <input type="text" id="araSearchInput" class="ara-input" placeholder="Filtrar por bairro, local ou rua..." autocomplete="off" oninput="onSearchInput()">
                 <button type="button" id="araClearSearch" class="ara-clear-btn" title="Limpar filtro" onclick="clearSearch()">×</button>
             </div>
             <select id="araFilterSelect" class="ara-select" aria-label="Filtrar por vencedor" onchange="renderBairrosList()">
@@ -2154,7 +2377,8 @@ def gerar_mapa_interativo(
 
         const MAPA_BAIRRO_POR_NOME = Object.create(null);
         ARA_BAIRROS.forEach(b => {{
-            b._search = normStr(b.nome + " " + (b.escolas || "") + " " + (b.zonas || ""));
+            const endStr = (b.locais_detalhados || []).map(l => (l.nome || "") + " " + (l.endereco || "") + " " + (l.cep || "")).join(" ");
+            b._search = normStr(b.nome + " " + (b.escolas || "") + " " + (b.zonas || "") + " " + endStr);
             MAPA_BAIRRO_POR_NOME[b.nome] = b;
         }});
 
@@ -2323,10 +2547,44 @@ def gerar_mapa_interativo(
             const varAbst = b.abst_t2 - b.abst_t1;
             const sVarAbst = varAbst > 0 ? "+" : "";
             const sufixoLoc = b.locais === 1 ? "local" : "locais";
+            const zeHtml = b.endereco_ze
+                ? `<div style="color:#52525b;font-size:10px;margin-bottom:5px;">Cartório: ${{escHtml(b.endereco_ze)}}</div>`
+                : "";
+
+            const listaLocais = Array.isArray(b.locais_detalhados) ? b.locais_detalhados : [];
+            let locaisHtml = "";
+            if (listaLocais.length > 0) {{
+                const rotuloTurnoLoc = (modoAtual === "t1") ? "1ºT" : ((modoAtual === "virada") ? "1º→2ºT" : "2ºT");
+                const itensHtml = listaLocais.map(l => {{
+                    const cepTxt = l.cep ? ` · CEP ${{escHtml(l.cep)}}` : "";
+                    const endTxt = l.endereco ? `${{escHtml(l.endereco)}}${{cepTxt}}` : "Endereço não informado";
+                    let votosLinha = "";
+                    if (modoAtual === "t1") {{
+                        votosLinha = `<span style="color:#991b1b;font-weight:600;">Lula ${{fmtInt(l.lula_t1)}}</span> (${{l.perc_lula_t1.toFixed(1)}}%) · <span style="color:#1e40af;font-weight:600;">Flávio ${{fmtInt(l.flavio_t1)}}</span> (${{l.perc_flavio_t1.toFixed(1)}}%) · Outros ${{fmtInt(l.outros_t1)}}`;
+                    }} else if (modoAtual === "virada") {{
+                        votosLinha = `<span style="color:#991b1b;font-weight:600;">Lula ${{fmtInt(l.cresc_lula, true)}}</span> · <span style="color:#1e40af;font-weight:600;">Flávio ${{fmtInt(l.cresc_flavio, true)}}</span> <span style="color:#52525b;">(2ºT: ${{fmtInt(l.lula_t2)}} × ${{fmtInt(l.flavio_t2)}})</span>`;
+                    }} else {{
+                        votosLinha = `<span style="color:#991b1b;font-weight:600;">Lula ${{fmtInt(l.lula_t2)}}</span> (${{l.perc_lula_t2.toFixed(1)}}%) · <span style="color:#1e40af;font-weight:600;">Flávio ${{fmtInt(l.flavio_t2)}}</span> (${{l.perc_flavio_t2.toFixed(1)}}%)`;
+                    }}
+                    return `<div style="padding:4px 0;border-bottom:1px dashed #e4e4e7;">
+                        <div style="font-weight:600;color:#18181b;font-size:10.5px;">${{escHtml(l.nome)}} <span style="font-weight:400;color:#71717a;">(${{l.secoes}} seç.)</span></div>
+                        <div style="color:#52525b;font-size:10px;">${{endTxt}}</div>
+                        <div style="font-size:10.5px;margin-top:1px;">${{votosLinha}}</div>
+                    </div>`;
+                }}).join("");
+                locaisHtml = `
+                    <div style="border-top:1px solid #e4e4e7;padding-top:5px;margin-top:6px;">
+                        <div style="font-weight:700;font-size:10.5px;color:#3f3f46;margin-bottom:2px;">Votos por local / endereço (${{rotuloTurnoLoc}} · ${{listaLocais.length}})</div>
+                        <div style="max-height:132px;overflow-y:auto;padding-right:3px;">${{itensHtml}}</div>
+                    </div>
+                `;
+            }}
+
             return `
-                <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:11.5px;min-width:255px;max-width:295px;color:#18181b;line-height:1.4;font-variant-numeric:tabular-nums;">
+                <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:11.5px;min-width:260px;max-width:305px;color:#18181b;line-height:1.38;font-variant-numeric:tabular-nums;">
                     <div style="font-weight:700;font-size:12.5px;color:#18181b;">${{escHtml(b.nome)}}</div>
-                    <div style="color:#52525b;font-size:10.5px;margin-bottom:6px;">${{escHtml(b.zonas)}} • ${{b.secoes}} seções (${{b.locais}} ${{sufixoLoc}})</div>
+                    <div style="color:#52525b;font-size:10.5px;margin-bottom:2px;">${{escHtml(b.zonas)}} • ${{b.secoes}} seções (${{b.locais}} ${{sufixoLoc}})</div>
+                    ${{zeHtml}}
 
                     <div style="border-top:1px solid #e4e4e7;padding-top:5px;">
                         <div style="font-weight:700;font-size:11px;color:#3f3f46;margin-bottom:2px;">2º Turno</div>
@@ -2344,6 +2602,7 @@ def gerar_mapa_interativo(
                         <div><strong>1º Turno:</strong> Lula ${{fmtInt(b.lula_t1)}} (${{b.perc_lula_t1.toFixed(1)}}%) × Flávio ${{fmtInt(b.flavio_t1)}} (${{b.perc_flavio_t1.toFixed(1)}}%) · Demais ${{fmtInt(b.outros_t1)}}</div>
                         <div><strong>Abstenção 1ºT:</strong> ${{fmtInt(b.abst_t1)}} de ${{fmtInt(b.aptos_t1)}} (${{b.perc_abst_t1.toFixed(2)}}%) · Variação: ${{sVarAbst}}${{fmtInt(varAbst)}}</div>
                     </div>
+                    ${{locaisHtml}}
                 </div>
             `;
         }}
@@ -2355,7 +2614,7 @@ def gerar_mapa_interativo(
                 const props = layer.feature && layer.feature.properties ? layer.feature.properties : {{}};
                 const b = MAPA_BAIRRO_POR_NOME[props.Bairro_Label];
                 if (b) {{
-                    layer.bindPopup(buildBairroPopupHtml(b), {{ maxWidth: 310 }});
+                    layer.bindPopup(function() {{ return buildBairroPopupHtml(b); }}, {{ maxWidth: 320 }});
                 }}
                 layer.on({{
                     mouseover: function(e) {{
@@ -2383,7 +2642,14 @@ def gerar_mapa_interativo(
         function refreshAllPolygonStyles() {{
             const gj = getGeoJsonInstance();
             if (!gj) return;
-            gj.eachLayer(layer => applyLayerStyle(layer, false));
+            gj.eachLayer(layer => {{
+                applyLayerStyle(layer, false);
+                if (layer.isPopupOpen && layer.isPopupOpen()) {{
+                    const p = layer.feature && layer.feature.properties ? layer.feature.properties : {{}};
+                    const b = MAPA_BAIRRO_POR_NOME[p.Bairro_Label];
+                    if (b && layer.setPopupContent) layer.setPopupContent(buildBairroPopupHtml(b));
+                }}
+            }});
         }}
 
         function switchTurno(modo) {{
@@ -2477,18 +2743,36 @@ def gerar_mapa_interativo(
                     fillOpacity: 0.9
                 }});
 
+                const cepInfo = e.cep ? ` · CEP ${{escHtml(e.cep)}}` : "";
+                const endLocal = e.endereco ? `${{escHtml(e.endereco)}}${{cepInfo}}` : "Endereço não informado";
+                const endCartorio = e.endereco_ze
+                    ? `<div style="color:#52525b;font-size:10px;margin-top:1px;">Cartório da ${{escHtml(e.zona)}}: ${{escHtml(e.endereco_ze)}}</div>`
+                    : "";
+                const corDifLocal = e.dif_votos_t2 >= 0 ? "#b2182b" : "#2166ac";
+                const sPctLocal = e.dif_perc_t2 > 0 ? "+" : "";
+                const abstLocalHtml = e.aptos_t2 > 0
+                    ? `<div style="margin-top:4px;color:#78350f;font-size:10.5px;"><strong>Abstenção no local (2ºT):</strong> ${{fmtInt(e.abst_t2)}} de ${{fmtInt(e.aptos_t2)}} aptos (${{e.perc_abst_t2.toFixed(2)}}%)</div>`
+                    : "";
+
                 const popupHtml = `
-                    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:11.5px;min-width:210px;color:#18181b;">
-                        <div style="font-weight:700;font-size:12px;">${{escHtml(e.nome)}}</div>
-                        <div style="color:#52525b;font-size:11px;margin-bottom:5px;">${{escHtml(e.bairro)}} • ${{escHtml(e.zona)}} (${{e.secoes}} seções)</div>
-                        <div style="border-top:1px solid #e4e4e7;padding-top:4px;margin-top:4px;">
-                            <strong>2º Turno:</strong> Lula ${{fmtInt(e.lula_t2)}} (${{e.perc_lula_t2.toFixed(1)}}%) × Flávio ${{fmtInt(e.flavio_t2)}} (${{e.perc_flavio_t2.toFixed(1)}}%)<br>
-                            <strong>1º Turno:</strong> Lula ${{fmtInt(e.lula_t1)}} (${{e.perc_lula_t1.toFixed(1)}}%) × Flávio ${{fmtInt(e.flavio_t1)}} (${{e.perc_flavio_t1.toFixed(1)}}%) • Demais ${{fmtInt(e.outros_t1)}}
+                    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:11.5px;min-width:235px;max-width:290px;color:#18181b;line-height:1.38;font-variant-numeric:tabular-nums;">
+                        <div style="font-weight:700;font-size:12px;color:#18181b;">${{escHtml(e.nome)}}</div>
+                        <div style="margin-top:3px;padding:4px 6px;background:#f4f4f5;border:1px solid #e4e4e7;border-radius:3px;">
+                            <div style="font-weight:600;color:#27272a;font-size:11px;">${{endLocal}}</div>
+                            <div style="color:#52525b;font-size:10.5px;">Bairro: ${{escHtml(e.bairro)}} • ${{escHtml(e.zona)}} (${{e.secoes}} seções)</div>
+                            ${{endCartorio}}
+                        </div>
+                        <div style="border-top:1px solid #e4e4e7;padding-top:5px;margin-top:5px;">
+                            <div><strong>2º Turno:</strong> Lula <strong>${{fmtInt(e.lula_t2)}}</strong> (${{e.perc_lula_t2.toFixed(1)}}%) × Flávio <strong>${{fmtInt(e.flavio_t2)}}</strong> (${{e.perc_flavio_t2.toFixed(1)}}%)</div>
+                            <div>Diferença: <strong style="color:${{corDifLocal}};">${{fmtInt(e.dif_votos_t2, true)}} votos (${{sPctLocal}}${{e.dif_perc_t2.toFixed(2)}} p.p.)</strong></div>
+                            ${{abstLocalHtml}}
+                            <div style="margin-top:4px;color:#3f3f46;font-size:10.5px;"><strong>1º Turno:</strong> Lula ${{fmtInt(e.lula_t1)}} (${{e.perc_lula_t1.toFixed(1)}}%) × Flávio ${{fmtInt(e.flavio_t1)}} (${{e.perc_flavio_t1.toFixed(1)}}%) · Demais ${{fmtInt(e.outros_t1)}}</div>
                         </div>
                     </div>
                 `;
-                marker.bindPopup(popupHtml);
-                marker.bindTooltip(escHtml(e.nome) + " (" + fmtInt(dv, true) + " votos)", {{ direction: "top" }});
+                marker.bindPopup(popupHtml, {{ maxWidth: 300 }});
+                const endTooltip = e.endereco ? ` — ${{escHtml(e.endereco)}}` : "";
+                marker.bindTooltip(escHtml(e.nome) + endTooltip + " (" + fmtInt(dv, true) + " votos)", {{ direction: "top" }});
                 escolasLayer.addLayer(marker);
             }});
             escolasLayer.addTo(map);
@@ -2741,6 +3025,7 @@ def exportar_resumo_csv(
         "Bairro_Label",
         "Zonas_Label",
         "Qtd_Secoes",
+        "Locais_Enderecos",
         "Votos_Lula",
         "Perc_Lula",
         "Votos_Flavio",

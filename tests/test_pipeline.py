@@ -140,6 +140,13 @@ class TestPipelineEleicoesAraraquara(unittest.TestCase):
             self.assertIn("32.682 (19.19%)", html_texto)
             self.assertIn("buildBairroPopupHtml", html_texto)
             self.assertIn("Abstenção nas seções do bairro (2ºT)", html_texto)
+            # Valida endereços exatos dos locais de votação (TSE), votos por local e cartórios das ZEs
+            self.assertIn("RUA JOÃO GURGEL, 1935", html_texto)
+            self.assertIn("14801-405", html_texto)
+            self.assertIn("Rua Itália (Rua 7), 1.673", html_texto)
+            self.assertIn("Alameda Paulista, 2.380", html_texto)
+            self.assertIn("Locais (67)", html_texto)
+            self.assertIn("Votos por local / endereço", html_texto)
 
             # Metadados de hospedagem e otimização de payload (sem bibliotecas mortas)
             self.assertIn('<html lang="pt-BR">', html_texto)
