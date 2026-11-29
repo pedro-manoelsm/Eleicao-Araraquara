@@ -15,6 +15,7 @@ import difflib
 import json
 import logging
 import re
+import shutil
 import struct
 import unicodedata
 import zlib
@@ -47,6 +48,7 @@ ARQUIVO_MALHA_GEOJSON = BASE_DIR / "bairros_araraquara.geojson"
 ARQUIVO_MALHA_SHP = BASE_DIR / "bairros_araraquara.shp"
 ARQUIVO_LIMITE_IBGE = BASE_DIR / "limite_municipal_araraquara_ibge.geojson"
 ARQUIVO_SAIDA_HTML = BASE_DIR / "mapa_eleicoes_araraquara_2026.html"
+ARQUIVO_INDEX_HTML = BASE_DIR / "index.html"
 ARQUIVO_SAIDA_CSV = BASE_DIR / "resultados_por_bairro_araraquara_2026.csv"
 
 MUNICIPIO_ALVO = "ARARAQUARA"
@@ -61,6 +63,14 @@ NR_NULO = 96
 # Centro da mancha urbana de Araraquara para enquadramento inicial
 LAT_ARARAQUARA = -21.7860
 LON_ARARAQUARA = -48.1660
+
+# Limites geográficos oficiais do Estado de São Paulo (IBGE UF 35 com margem nas divisas)
+SP_MIN_LAT = -25.35
+SP_MAX_LAT = -19.75
+SP_MIN_LON = -53.15
+SP_MAX_LON = -44.15
+MIN_ZOOM_SP = 7
+MAX_ZOOM_MAPA = 18
 
 URL_TSE_VOTACAO_BR = (
     "https://cdn.tse.jus.br/estatistica/sead/odsele/votacao_secao/votacao_secao_2026_BR.zip"
@@ -378,6 +388,7 @@ def _construir_malha_bairros_araraquara(locais_csv: Path, destino_geojson: Path)
 
     celulas_gdf = gpd.GeoDataFrame(registros_celulas, crs="EPSG:31982")
     bairros_gdf = celulas_gdf.dissolve(by="NM_BAIRRO").reset_index().to_crs("EPSG:4326")
+    bairros_gdf["geometry"] = shapely.set_precision(bairros_gdf.geometry, 1e-5)
     bairros_gdf[["NM_BAIRRO", "geometry"]].to_file(destino_geojson, driver="GeoJSON")
     logger.info("Malha %s gerada com %d polígonos de bairros.", destino_geojson.name, len(bairros_gdf))
 
@@ -393,7 +404,7 @@ def validar_e_preparar_inputs(
 
     precisa_baixar_votos = not caminho_votacao.exists()
     if not precisa_baixar_votos:
-        amostra = pd.read_csv(caminho_votacao, sep=";", encoding="latin1", nrows=500)
+        amostra = pd.read_csv(caminho_votacao, sep=";", encoding="latin1", nrows=5)
         colunas_obrigatorias = {
             "NM_MUNICIPIO", "CD_CARGO", "NR_TURNO", "NR_ZONA", "NR_SECAO", "NM_VOTAVEL", "NR_VOTAVEL", "QT_VOTOS"
         }
@@ -401,9 +412,9 @@ def validar_e_preparar_inputs(
         if faltantes:
             raise ValueError(f"Colunas ausentes em {caminho_votacao.name}: {faltantes}")
         df_cargo = pd.read_csv(
-            caminho_votacao, sep=";", encoding="latin1", usecols=["CD_CARGO", "NM_MUNICIPIO"]
+            caminho_votacao, sep=";", encoding="latin1", usecols=["CD_CARGO"]
         )
-        if not (df_cargo["CD_CARGO"] == CARGO_PRESIDENTE).any():
+        if not (pd.to_numeric(df_cargo["CD_CARGO"], errors="coerce") == CARGO_PRESIDENTE).any():
             logger.warning(
                 "O arquivo %s não possui CD_CARGO == 1. Baixando recorte de Presidente para Araraquara...",
                 caminho_votacao.name,
@@ -416,7 +427,7 @@ def validar_e_preparar_inputs(
     if not caminho_locais.exists():
         _baixar_locais_araraquara_tse(caminho_locais)
     else:
-        amostra_loc = pd.read_csv(caminho_locais, sep=";", encoding="latin1", nrows=10)
+        amostra_loc = pd.read_csv(caminho_locais, sep=";", encoding="latin1", nrows=5)
         colunas_loc_obrig = {"NM_MUNICIPIO", "NR_ZONA", "NR_SECAO", "NM_BAIRRO"}
         faltantes_loc = colunas_loc_obrig - set(amostra_loc.columns)
         if faltantes_loc:
@@ -439,6 +450,54 @@ def validar_e_preparar_inputs(
 # ==============================================================================
 # 3. PIPELINE ETL (1º TURNO, 2º TURNO, VIRADA, BAIRROS E LOCAIS DE VOTAÇÃO)
 # ==============================================================================
+def extrair_resumo_outros_t1(caminho_votacao: Path) -> str:
+    """
+    Extrai dinamicamente a votação nominal dos demais candidatos do 1º Turno
+    (excluindo 13, 22, brancos e nulos) para exibição fidedigna no painel.
+    """
+    if not caminho_votacao.exists():
+        return ""
+    df_v = pd.read_csv(
+        caminho_votacao,
+        sep=";",
+        encoding="latin1",
+        usecols=["NM_MUNICIPIO", "CD_CARGO", "NR_TURNO", "NR_VOTAVEL", "NM_VOTAVEL", "QT_VOTOS"],
+    )
+    mask = (
+        (df_v["NM_MUNICIPIO"].apply(padronizar_texto) == MUNICIPIO_ALVO)
+        & (pd.to_numeric(df_v["CD_CARGO"], errors="coerce") == CARGO_PRESIDENTE)
+        & (pd.to_numeric(df_v["NR_TURNO"], errors="coerce") == 1)
+    )
+    sub = df_v[mask].copy()
+    if sub.empty:
+        return ""
+    sub["NR_VOTAVEL"] = pd.to_numeric(sub["NR_VOTAVEL"], errors="coerce")
+    sub["QT_VOTOS"] = pd.to_numeric(sub["QT_VOTOS"], errors="coerce").fillna(0).astype(int)
+    outros = sub[~sub["NR_VOTAVEL"].isin([NR_LULA, NR_FLAVIO, NR_BRANCO, NR_NULO])]
+    if outros.empty:
+        return ""
+
+    ranking = (
+        outros.groupby("NM_VOTAVEL", as_index=False)["QT_VOTOS"]
+        .sum()
+        .sort_values("QT_VOTOS", ascending=False)
+    )
+    partes = []
+    for _, row in ranking.head(4).iterrows():
+        nome_limpo = str(row["NM_VOTAVEL"]).strip().title()
+        # Mantém preposições em minúsculo
+        for prep in [" Da ", " De ", " Do ", " Das ", " Dos "]:
+            nome_limpo = nome_limpo.replace(prep, prep.lower())
+        v_fmt = f"{int(row['QT_VOTOS']):,}".replace(",", ".")
+        partes.append(f"{nome_limpo} ({v_fmt})")
+
+    restante = int(ranking.iloc[4:]["QT_VOTOS"].sum()) if len(ranking) > 4 else 0
+    if restante > 0:
+        r_fmt = f"{restante:,}".replace(",", ".")
+        partes.append(f"Outros ({r_fmt})")
+    return " • ".join(partes)
+
+
 def processar_votos_secao(caminho_votacao: Path) -> pd.DataFrame:
     """
     Lê `votacao_secao_2026_SP.csv` (separador `;`, encoding `latin1`), filtra
@@ -449,7 +508,10 @@ def processar_votos_secao(caminho_votacao: Path) -> pd.DataFrame:
     `Votos_Nulos_T1`).
     """
     logger.info("=== ETAPA 1 (ETL): Leitura, Filtragem e Pivotamento (1º e 2º Turnos) por Seção ===")
-    df_votos = pd.read_csv(caminho_votacao, sep=";", encoding="latin1")
+    colunas_leitura = [
+        "NM_MUNICIPIO", "CD_CARGO", "NR_TURNO", "NR_ZONA", "NR_SECAO", "NR_VOTAVEL", "NM_VOTAVEL", "QT_VOTOS"
+    ]
+    df_votos = pd.read_csv(caminho_votacao, sep=";", encoding="latin1", usecols=colunas_leitura)
 
     mask_municipio = df_votos["NM_MUNICIPIO"].apply(padronizar_texto) == MUNICIPIO_ALVO
     mask_cargo = pd.to_numeric(df_votos["CD_CARGO"], errors="coerce") == CARGO_PRESIDENTE
@@ -680,7 +742,7 @@ def cruzar_votos_com_locais(df_secoes: pd.DataFrame, caminho_locais: Path) -> pd
             ),
             Locais_Lista=(
                 "NM_LOCAL_VOTACAO",
-                lambda s: " • ".join(sorted(s.dropna().astype(str).unique())[:4]),
+                lambda s: " • ".join(sorted(s.dropna().astype(str).unique())[:6]),
             ),
             Votos_Lula=("Votos_Lula", "sum"),
             Votos_Flavio=("Votos_Flavio", "sum"),
@@ -755,8 +817,8 @@ def agregar_locais_votacao(df_secoes: pd.DataFrame, caminho_locais: Path) -> Lis
                 "endereco": str(r.get("Endereco", "")),
                 "zona": f"{int(r['NR_ZONA'])}ª ZE",
                 "secoes": int(r["secoes"]),
-                "lat": round(float(r["lat"]), 6),
-                "lon": round(float(r["lon"]), 6),
+                "lat": round(float(r["lat"]), 5),
+                "lon": round(float(r["lon"]), 5),
                 "lula_t2": int(r["Votos_Lula"]),
                 "flavio_t2": int(r["Votos_Flavio"]),
                 "perc_lula_t2": float(r["Perc_Lula"]),
@@ -876,14 +938,15 @@ def unir_dados_malha_geografica(
     gdf_final["Bairro_Label"] = gdf_final["NM_BAIRRO_EXIBICAO"].fillna(
         gdf_final["NM_BAIRRO_GEO_ORIG"]
     )
-    gdf_final["Zonas_Label"] = gdf_final.apply(
-        lambda r: (
-            f"{r['Zonas_Eleitorais']} • {int(r['Qtd_Secoes'])} seções ({int(r.get('Qtd_Locais', 1))} local/is)"
-            if pd.notna(r.get("Qtd_Secoes"))
-            else "Sem local de votação no bairro"
-        ),
-        axis=1,
-    )
+
+    def _formatar_zonas(r: pd.Series) -> str:
+        if pd.isna(r.get("Qtd_Secoes")):
+            return "Sem local de votação no bairro"
+        n_loc = int(r.get("Qtd_Locais", 1))
+        sufixo = "local" if n_loc == 1 else "locais"
+        return f"{r['Zonas_Eleitorais']} • {int(r['Qtd_Secoes'])} seções ({n_loc} {sufixo})"
+
+    gdf_final["Zonas_Label"] = gdf_final.apply(_formatar_zonas, axis=1)
     gdf_final["Lula_Label"] = gdf_final.apply(
         lambda r: (
             f"{int(r['Votos_Lula']):,} votos ({r['Perc_Lula']:.2f}%)".replace(",", ".")
@@ -921,7 +984,7 @@ def unir_dados_malha_geografica(
         return (
             f"Lula {l1} ({row['Perc_Lula_T1']:.1f}%) × "
             f"Flávio {f1} ({row['Perc_Flavio_T1']:.1f}%) • "
-            f"3ª Via: {o1} ({row['Perc_Outros_T1']:.1f}%)"
+            f"Demais: {o1} ({row['Perc_Outros_T1']:.1f}%)"
         )
 
     def _formatar_virada(row: pd.Series) -> str:
@@ -942,11 +1005,12 @@ def unir_dados_malha_geografica(
     gdf_final["Turno1_Label"] = gdf_final.apply(_formatar_t1, axis=1)
     gdf_final["Virada_Label"] = gdf_final.apply(_formatar_virada, axis=1)
 
-    # Calcula centróides para os rótulos e navegação do dashboard
+    # Calcula centróides para os rótulos e reduz precisão geométrica supérflua (~1.1m)
     gdf_utm = gdf_final.to_crs("EPSG:31982")
     pts_repr = gdf_utm.geometry.representative_point().to_crs("EPSG:4326")
-    gdf_final["centroid_lat"] = pts_repr.y.round(6)
-    gdf_final["centroid_lon"] = pts_repr.x.round(6)
+    gdf_final["centroid_lat"] = pts_repr.y.round(5)
+    gdf_final["centroid_lon"] = pts_repr.x.round(5)
+    gdf_final["geometry"] = shapely.set_precision(gdf_final.geometry, 1e-5)
 
     votos_tse_total = int(df_bairros["Total_Votos_Validos"].sum())
     votos_mapa_total = int(gdf_final["Total_Votos_Validos"].fillna(0).sum())
@@ -962,9 +1026,9 @@ def unir_dados_malha_geografica(
 
 
 # ==============================================================================
-# 5. VISUALIZAÇÃO INTERATIVA (DASHBOARD EDITORIAL MODERNO + 1º/2º TURNOS + VIRADA)
+# 5. VISUALIZAÇÃO INTERATIVA OTIMIZADA E PRONTA PARA HOSPEDAGEM
 # ==============================================================================
-def _cor_rdbu_divergente(valor: Optional[float], limite: float = 40.0) -> str:
+def _cor_rdbu_divergente(valor: Optional[float], limite: float = 42.0) -> str:
     """
     Interpola suavemente na paleta divergente RdBu invertida (11 stops ColorBrewer):
     -limite (Azul escuro Flávio #053061) -> 0 (Neutro #f8fafc) -> +limite (Vermelho escuro Lula #67001f).
@@ -997,21 +1061,62 @@ def _cor_rdbu_divergente(valor: Optional[float], limite: float = 40.0) -> str:
     return "#f8fafc"
 
 
+def _otimizar_html_para_producao(html_bruto: str) -> str:
+    """
+    Remove dependências de terceiros não utilizadas injetadas por padrão pelo Folium
+    (jQuery, Bootstrap 5, Bootstrap 3 Glyphicons, FontAwesome e AwesomeMarkers — ~600 KB
+    de requisições bloqueantes) mantendo apenas o Leaflet 1.9.3, e adiciona metadados
+    de produção (lang="pt-BR", title, SEO/OpenGraph, viewport-fit=cover e favicon inline).
+    """
+    padroes_remover = [
+        r'<script src="https://code\.jquery\.com/[^"]+"></script>\s*',
+        r'<script src="https://cdn\.jsdelivr\.net/npm/bootstrap@[^"]+"></script>\s*',
+        r'<script src="https://cdnjs\.cloudflare\.com/ajax/libs/Leaflet\.awesome-markers/[^"]+"></script>\s*',
+        r'<link rel="stylesheet" href="https://cdn\.jsdelivr\.net/npm/bootstrap@[^"]+"/>\s*',
+        r'<link rel="stylesheet" href="https://netdna\.bootstrapcdn\.com/bootstrap/[^"]+"/>\s*',
+        r'<link rel="stylesheet" href="https://cdn\.jsdelivr\.net/npm/@fortawesome/[^"]+"/>\s*',
+        r'<link rel="stylesheet" href="https://cdnjs\.cloudflare\.com/ajax/libs/Leaflet\.awesome-markers/[^"]+"/>\s*',
+        r'<link rel="stylesheet" href="https://cdn\.jsdelivr\.net/gh/python-visualization/folium/[^"]+"/>\s*',
+    ]
+    html_limpo = html_bruto
+    for padrao in padroes_remover:
+        html_limpo = re.sub(padrao, "", html_limpo)
+
+    html_limpo = html_limpo.replace("<html>", '<html lang="pt-BR">', 1)
+
+    # Atualiza viewport para suportar safe-area no mobile
+    html_limpo = re.sub(
+        r'<meta name="viewport"[^>]+/>',
+        '<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover" />',
+        html_limpo,
+        count=1,
+    )
+
+    meta_producao = """
+    <title>Eleições 2026 em Araraquara (SP) — Apuração por Bairro</title>
+    <meta name="description" content="Mapa coroplético interativo da apuração presidencial de 2026 (1º e 2º turnos) por bairro e local de votação em Araraquara (SP). Fonte: TSE e IBGE." />
+    <meta property="og:title" content="Eleições 2026 em Araraquara (SP) — Mapa Interativo por Bairro" />
+    <meta property="og:description" content="Compare os votos de Lula e Flávio Bolsonaro nos 45 bairros e 66 locais de votação de Araraquara (1º Turno, 2º Turno e Variação)." />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="pt_BR" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='16' height='32' fill='%23b2182b'/%3E%3Crect x='16' width='16' height='32' fill='%232166ac'/%3E%3C/svg%3E" />
+    """
+    html_limpo = html_limpo.replace("<head>", "<head>" + meta_producao, 1)
+    return html_limpo
+
+
 def gerar_mapa_interativo(
     gdf_final: gpd.GeoDataFrame,
     caminho_saida_html: Path = ARQUIVO_SAIDA_HTML,
     escolas_lista: Optional[List[Dict[str, Any]]] = None,
+    resumo_outros_t1: Optional[str] = None,
 ) -> Path:
     """
-    Gera o mapa coroplético interativo com Dashboard Editorial completo:
-    - Seletor em tempo real: [2º Turno], [1º Turno] e [Virada 1º → 2º Turno];
-    - Camadas base CartoDB Positron (Claro), CartoDB Voyager (Ruas), CartoDB Dark Matter
-      (Modo Escuro) e Satélite Esri (100% compatíveis com file:// sem erro 403);
-    - Contorno territorial oficial do município de Araraquara (IBGE);
-    - Camada interativa das 66 Escolas / Locais de Votação + Rótulos nos bairros;
-    - Busca e Ranking lateral dos 45 bairros com zoom suave ao clicar.
+    Gera o mapa coroplético interativo em vista de satélite (Esri World Imagery),
+    com área de arraste/zoom restrita ao Estado de São Paulo (`maxBounds`),
+    interface responsiva (desktop + mobile) e HTML otimizado para hospedagem.
     """
-    logger.info("=== ETAPA 4 (OUTPUT): Geração do Mapa Coroplético e Dashboard Interativo ===")
+    logger.info("=== ETAPA 4 (OUTPUT): Geração do Mapa Interativo Otimizado ===")
 
     if escolas_lista is None and ARQUIVO_VOTACAO.exists() and ARQUIVO_LOCAIS.exists():
         try:
@@ -1022,9 +1127,19 @@ def gerar_mapa_interativo(
     elif escolas_lista is None:
         escolas_lista = []
 
+    if resumo_outros_t1 is None:
+        resumo_outros_t1 = extrair_resumo_outros_t1(ARQUIVO_VOTACAO)
+
     mapa = folium.Map(
         location=[LAT_ARARAQUARA, LON_ARARAQUARA],
         zoom_start=13,
+        min_zoom=MIN_ZOOM_SP,
+        max_zoom=MAX_ZOOM_MAPA,
+        max_bounds=True,
+        min_lat=SP_MIN_LAT,
+        max_lat=SP_MAX_LAT,
+        min_lon=SP_MIN_LON,
+        max_lon=SP_MAX_LON,
         tiles=None,
         control_scale=True,
         zoom_control=True,
@@ -1035,15 +1150,18 @@ def gerar_mapa_interativo(
         tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
         attr="Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics",
         name="Satélite (Esri World Imagery)",
+        min_zoom=MIN_ZOOM_SP,
+        max_zoom=MAX_ZOOM_MAPA,
         control=False,
         show=True,
     ).add_to(mapa)
 
-    # Contorno oficial do município de Araraquara (IBGE) ao fundo
+    # Contorno oficial do município de Araraquara (IBGE) ao fundo com precisão enxuta
     if ARQUIVO_LIMITE_IBGE.exists():
         gdf_mun = gpd.read_file(ARQUIVO_LIMITE_IBGE).set_crs("EPSG:4326", allow_override=True)
+        gdf_mun["geometry"] = shapely.set_precision(gdf_mun.geometry, 1e-5)
         folium.GeoJson(
-            gdf_mun,
+            gdf_mun[["geometry"]],
             name="Limite Municipal Oficial (IBGE)",
             style_function=lambda _: {
                 "fillColor": "transparent",
@@ -1055,9 +1173,15 @@ def gerar_mapa_interativo(
             interactive=False,
         ).add_to(mapa)
 
-    valores_dif = gdf_final["Diferenca_Percentual"].dropna()
-    limite_t2 = max(abs(float(valores_dif.min())), abs(float(valores_dif.max())), 10.0)
-    limite_t2 = round(limite_t2 + 1.0, 1)
+    # Cálculo consistente dos limites de escala simétricos para 2ºT, 1ºT e Virada
+    vals_t2 = gdf_final["Diferenca_Percentual"].dropna()
+    limite_t2 = float(max(round(max(abs(float(vals_t2.min())), abs(float(vals_t2.max()))) + 1.0, 0), 10.0))
+
+    vals_t1 = gdf_final.get("Diferenca_Percentual_T1", pd.Series([35.0])).dropna()
+    limite_t1 = float(max(round(max(abs(float(vals_t1.min())), abs(float(vals_t1.max()))) + 1.0, 0), 10.0))
+
+    vals_vir = gdf_final.get("Virada_Percentual", pd.Series([15.0])).dropna()
+    limite_virada = float(max(round(max(abs(float(vals_vir.min())), abs(float(vals_vir.max()))) + 1.0, 0), 10.0))
 
     def estilo_poligono(feature: dict) -> dict:
         valor = feature["properties"].get("Diferenca_Percentual")
@@ -1069,23 +1193,17 @@ def gerar_mapa_interativo(
             "fillOpacity": 0.65,
         }
 
-    def estilo_destaque(_feature: dict) -> dict:
-        return {
-            "weight": 2.4,
-            "color": "#ffffff",
-            "fillOpacity": 0.82,
-        }
-
+    tooltip_fields = [
+        "Bairro_Label",
+        "Zonas_Label",
+        "Lula_Label",
+        "Flavio_Label",
+        "Diferenca_Label",
+        "Turno1_Label",
+        "Virada_Label",
+    ]
     tooltip = folium.GeoJsonTooltip(
-        fields=[
-            "Bairro_Label",
-            "Zonas_Label",
-            "Lula_Label",
-            "Flavio_Label",
-            "Diferenca_Label",
-            "Turno1_Label",
-            "Virada_Label",
-        ],
+        fields=tooltip_fields,
         aliases=[
             "Bairro:",
             "Zonas / Seções:",
@@ -1110,33 +1228,42 @@ def gerar_mapa_interativo(
         ),
     )
 
+    # Envia ao GeoJSON apenas as colunas estritamente necessárias para reduzir o payload HTML
+    colunas_geojson = tooltip_fields + ["Diferenca_Percentual", "geometry"]
+    gdf_enxuto = gdf_final[colunas_geojson].copy()
+
+    # Nota: Não passamos highlight_function estático do Folium porque o Folium gera um
+    # mouseout -> resetStyle() que reverteria as cores do 1º Turno / Virada para o 2º Turno.
+    # O destaque de hover/clique é controlado diretamente via JavaScript respeitando `modoAtual`.
     camada_bairros = folium.GeoJson(
-        gdf_final,
+        gdf_enxuto,
         name="Bairros de Araraquara (Eleições 2026)",
         style_function=estilo_poligono,
-        highlight_function=estilo_destaque,
         tooltip=tooltip,
     )
     camada_bairros.add_to(mapa)
 
     # --------------------------------------------------------------------------
-    # PREPARAÇÃO DOS DADOS JSON PARA O DASHBOARD INTERATIVO (1ºT, 2ºT e VIRADA)
+    # PREPARAÇÃO DOS DADOS JSON DINÂMICOS (ZERO VALORES HARDCODED)
     # --------------------------------------------------------------------------
-    t2_lula = int(gdf_final["Votos_Lula"].sum())
-    t2_flavio = int(gdf_final["Votos_Flavio"].sum())
-    t2_brancos = int(gdf_final.get("Votos_Brancos_T2", pd.Series([1757])).sum())
-    t2_nulos = int(gdf_final.get("Votos_Nulos_T2", pd.Series([3937])).sum())
+    qtd_secoes_total = int(gdf_final.get("Qtd_Secoes", pd.Series([0])).fillna(0).sum())
+    qtd_locais_total = len(escolas_lista) if escolas_lista else int(gdf_final.get("Qtd_Locais", pd.Series([0])).fillna(0).sum())
+
+    t2_lula = int(gdf_final["Votos_Lula"].fillna(0).sum())
+    t2_flavio = int(gdf_final["Votos_Flavio"].fillna(0).sum())
+    t2_brancos = int(gdf_final.get("Votos_Brancos_T2", pd.Series([0])).fillna(0).sum())
+    t2_nulos = int(gdf_final.get("Votos_Nulos_T2", pd.Series([0])).fillna(0).sum())
     t2_validos = t2_lula + t2_flavio
     t2_perc_lula = round((t2_lula / t2_validos) * 100.0, 2) if t2_validos else 0.0
     t2_perc_flavio = round((t2_flavio / t2_validos) * 100.0, 2) if t2_validos else 0.0
     t2_dif_votos = t2_lula - t2_flavio
     t2_dif_perc = round(t2_perc_lula - t2_perc_flavio, 2)
 
-    t1_lula = int(gdf_final.get("Votos_Lula_T1", pd.Series([0])).sum())
-    t1_flavio = int(gdf_final.get("Votos_Flavio_T1", pd.Series([0])).sum())
-    t1_outros = int(gdf_final.get("Votos_Outros_T1", pd.Series([0])).sum())
-    t1_brancos = int(gdf_final.get("Votos_Brancos_T1", pd.Series([3034])).sum())
-    t1_nulos = int(gdf_final.get("Votos_Nulos_T1", pd.Series([4822])).sum())
+    t1_lula = int(gdf_final.get("Votos_Lula_T1", pd.Series([0])).fillna(0).sum())
+    t1_flavio = int(gdf_final.get("Votos_Flavio_T1", pd.Series([0])).fillna(0).sum())
+    t1_outros = int(gdf_final.get("Votos_Outros_T1", pd.Series([0])).fillna(0).sum())
+    t1_brancos = int(gdf_final.get("Votos_Brancos_T1", pd.Series([0])).fillna(0).sum())
+    t1_nulos = int(gdf_final.get("Votos_Nulos_T1", pd.Series([0])).fillna(0).sum())
     t1_validos = t1_lula + t1_flavio + t1_outros
     t1_perc_lula = round((t1_lula / t1_validos) * 100.0, 2) if t1_validos else 0.0
     t1_perc_flavio = round((t1_flavio / t1_validos) * 100.0, 2) if t1_validos else 0.0
@@ -1180,14 +1307,21 @@ def gerar_mapa_interativo(
 
     total_lula_fmt = f"{t2_lula:,}".replace(",", ".")
     total_flavio_fmt = f"{t2_flavio:,}".replace(",", ".")
+    t2_validos_fmt = f"{t2_validos:,}".replace(",", ".")
+    t1_validos_fmt = f"{t1_validos:,}".replace(",", ".")
+    t1_outros_fmt = f"{t1_outros:,}".replace(",", ".")
     sinal_dif_v = "+" if t2_dif_votos >= 0 else ""
     dif_votos_fmt = f"{sinal_dif_v}{t2_dif_votos:,}".replace(",", ".")
+    lim_t2_int = int(limite_t2)
+
+    subtitulo_t2 = f"{qtd_secoes_total} seções • {t2_validos_fmt} votos válidos"
+    subtitulo_t1 = f"{qtd_secoes_total} seções • {t1_validos_fmt} votos válidos"
 
     resumo_municipal_json = json.dumps(
         {
             "t2": {
                 "titulo": "2º Turno (25/10/2026)",
-                "subtitulo": "602 seções apuradas • Votos válidos: 131.917",
+                "subtitulo": subtitulo_t2,
                 "lula_votos": t2_lula,
                 "flavio_votos": t2_flavio,
                 "outros_votos": 0,
@@ -1198,12 +1332,12 @@ def gerar_mapa_interativo(
                 "dif_perc": t2_dif_perc,
                 "brancos": t2_brancos,
                 "nulos": t2_nulos,
-                "limite_escala": 40.0,
+                "limite_escala": limite_t2,
                 "legenda_titulo": "Diferença no 2º Turno (% Lula − % Flávio)",
             },
             "t1": {
                 "titulo": "1º Turno (04/10/2026)",
-                "subtitulo": "602 seções apuradas • Votos válidos: 125.337",
+                "subtitulo": subtitulo_t1,
                 "lula_votos": t1_lula,
                 "flavio_votos": t1_flavio,
                 "outros_votos": t1_outros,
@@ -1214,12 +1348,12 @@ def gerar_mapa_interativo(
                 "dif_perc": t1_dif_perc,
                 "brancos": t1_brancos,
                 "nulos": t1_nulos,
-                "limite_escala": 35.0,
+                "limite_escala": limite_t1,
                 "legenda_titulo": "Diferença no 1º Turno (% Lula − % Flávio)",
             },
             "virada": {
                 "titulo": "Variação 1º → 2º Turno",
-                "subtitulo": "Evolução de votos entre o 1º e o 2º turno",
+                "subtitulo": "Evolução líquida de votos entre os turnos",
                 "lula_votos": t2_lula - t1_lula,
                 "flavio_votos": t2_flavio - t1_flavio,
                 "outros_votos": 0,
@@ -1230,7 +1364,7 @@ def gerar_mapa_interativo(
                 "dif_perc": round(t2_dif_perc - t1_dif_perc, 2),
                 "brancos": t2_brancos - t1_brancos,
                 "nulos": t2_nulos - t1_nulos,
-                "limite_escala": 15.0,
+                "limite_escala": limite_virada,
                 "legenda_titulo": "Variação da margem 1º → 2º Turno (p.p.)",
             },
         },
@@ -1241,25 +1375,41 @@ def gerar_mapa_interativo(
     map_var = mapa.get_name()
     geojson_var = camada_bairros.get_name()
 
+    bloco_outros_html = ""
+    if t1_outros > 0:
+        detalhe_outros = resumo_outros_t1 or f"Outros candidatos ({t1_outros_fmt})"
+        bloco_outros_html = f"""
+            <div class="ara-outros-note" id="araOutrosBox">
+                <strong>Demais candidatos no 1º Turno ({t1_outros_fmt} votos • {t1_perc_outros:.2f}%):</strong><br>
+                {detalhe_outros}
+            </div>
+        """
+    else:
+        bloco_outros_html = '<div class="ara-outros-note" id="araOutrosBox"></div>'
+
     dashboard_html = f"""
     <style>
+        *, *::before, *::after {{
+            box-sizing: border-box;
+        }}
         .ara-panel {{
             position: fixed;
             top: 12px;
             left: 52px;
             bottom: 24px;
-            width: 356px;
+            width: 364px;
             max-width: calc(100vw - 64px);
-            z-index: 9999;
+            z-index: 1000;
             background-color: rgba(255, 255, 255, 0.95);
             border: 1px solid #d4d4d8;
             border-radius: 4px;
-            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
             color: #18181b;
             display: flex;
             flex-direction: column;
             font-size: 12px;
+            user-select: none;
         }}
         .ara-header {{
             padding: 10px 14px;
@@ -1278,7 +1428,7 @@ def gerar_mapa_interativo(
             font-family: inherit;
             font-size: 11px;
             font-weight: 600;
-            padding: 3px 8px;
+            padding: 4px 9px;
             cursor: pointer;
             white-space: nowrap;
         }}
@@ -1300,10 +1450,11 @@ def gerar_mapa_interativo(
             display: none;
         }}
         .ara-title {{
-            font-size: 14px;
+            font-size: 13.5px;
             font-weight: 700;
             color: #18181b;
             margin: 0;
+            line-height: 1.25;
         }}
         .ara-subtitle {{
             font-size: 11px;
@@ -1327,6 +1478,7 @@ def gerar_mapa_interativo(
             font-weight: 600;
             padding: 8px 4px;
             cursor: pointer;
+            transition: background-color 0.12s ease;
         }}
         .ara-tab-btn:last-child {{
             border-right: none;
@@ -1347,9 +1499,11 @@ def gerar_mapa_interativo(
         .ara-round-header {{
             display: flex;
             justify-content: space-between;
+            align-items: baseline;
             font-size: 11px;
             color: #52525b;
-            margin-bottom: 8px;
+            margin-bottom: 7px;
+            gap: 6px;
         }}
         .ara-summary-table {{
             width: 100%;
@@ -1357,7 +1511,7 @@ def gerar_mapa_interativo(
             font-variant-numeric: tabular-nums;
         }}
         .ara-summary-table td {{
-            padding: 4px 0;
+            padding: 3.5px 0;
             font-size: 12px;
         }}
         .ara-swatch {{
@@ -1373,10 +1527,11 @@ def gerar_mapa_interativo(
             background: #e4e4e7;
             display: flex;
             margin: 6px 0 8px 0;
+            overflow: hidden;
         }}
-        .ara-bar-lula {{ background: #b2182b; height: 100%; }}
-        .ara-bar-outros {{ background: #a1a1aa; height: 100%; }}
-        .ara-bar-flavio {{ background: #2166ac; height: 100%; }}
+        .ara-bar-lula {{ background: #b2182b; height: 100%; transition: width 0.2s ease; }}
+        .ara-bar-outros {{ background: #a1a1aa; height: 100%; transition: width 0.2s ease; }}
+        .ara-bar-flavio {{ background: #2166ac; height: 100%; transition: width 0.2s ease; }}
         .ara-diff-row {{
             display: flex;
             justify-content: space-between;
@@ -1384,13 +1539,22 @@ def gerar_mapa_interativo(
             border-top: 1px solid #f4f4f5;
             font-size: 11.5px;
             color: #3f3f46;
+            font-variant-numeric: tabular-nums;
+        }}
+        .ara-meta-row {{
+            display: flex;
+            justify-content: space-between;
+            margin-top: 4px;
+            font-size: 10.5px;
+            color: #71717a;
+            font-variant-numeric: tabular-nums;
         }}
         .ara-outros-note {{
             display: none;
             margin-top: 6px;
             padding-top: 6px;
             border-top: 1px solid #f4f4f5;
-            font-size: 11px;
+            font-size: 10.5px;
             color: #52525b;
             line-height: 1.35;
         }}
@@ -1403,6 +1567,7 @@ def gerar_mapa_interativo(
             align-items: center;
             font-size: 11px;
             color: #3f3f46;
+            gap: 6px;
         }}
         .ara-link-btn {{
             background: none;
@@ -1423,30 +1588,50 @@ def gerar_mapa_interativo(
             align-items: center;
             gap: 4px;
             cursor: pointer;
-            margin-left: 8px;
+            margin-left: 6px;
         }}
         .ara-filter-bar {{
             padding: 8px 14px;
             border-bottom: 1px solid #e4e4e7;
             display: flex;
             gap: 6px;
+            align-items: center;
+        }}
+        .ara-search-box {{
+            position: relative;
+            flex: 1;
+            display: flex;
+            align-items: center;
         }}
         .ara-input {{
-            flex: 1;
+            width: 100%;
             font-family: inherit;
             font-size: 11.5px;
-            padding: 4px 8px;
+            padding: 5px 22px 5px 8px;
             border: 1px solid #d4d4d8;
             border-radius: 3px;
             outline: none;
+            user-select: text;
         }}
         .ara-input:focus {{
             border-color: #52525b;
         }}
+        .ara-clear-btn {{
+            position: absolute;
+            right: 5px;
+            background: none;
+            border: none;
+            color: #71717a;
+            font-size: 13px;
+            line-height: 1;
+            cursor: pointer;
+            display: none;
+            padding: 2px;
+        }}
         .ara-select {{
             font-family: inherit;
             font-size: 11.5px;
-            padding: 4px 6px;
+            padding: 5px 6px;
             border: 1px solid #d4d4d8;
             border-radius: 3px;
             background: #ffffff;
@@ -1455,6 +1640,7 @@ def gerar_mapa_interativo(
         .ara-table-wrap {{
             flex: 1;
             overflow-y: auto;
+            -webkit-overflow-scrolling: touch;
         }}
         .ara-data-table {{
             width: 100%;
@@ -1466,21 +1652,36 @@ def gerar_mapa_interativo(
             position: sticky;
             top: 0;
             background: #f4f4f5;
-            color: #52525b;
+            color: #3f3f46;
             font-weight: 600;
             text-align: left;
-            padding: 6px 10px;
+            padding: 6px 8px;
             border-bottom: 1px solid #d4d4d8;
             font-size: 11px;
+            cursor: pointer;
+            white-space: nowrap;
+        }}
+        .ara-data-table th:hover {{
+            background: #e4e4e7;
+            color: #18181b;
         }}
         .ara-data-table td {{
-            padding: 6px 10px;
+            padding: 6px 8px;
             border-bottom: 1px solid #f4f4f5;
             color: #27272a;
         }}
         .ara-data-table tr:hover td {{
             background: #f4f4f5;
             cursor: pointer;
+        }}
+        .ara-data-table tr.selected td {{
+            background: #eff6ff;
+            font-weight: 600;
+        }}
+        .ara-empty-row {{
+            text-align: center;
+            color: #71717a;
+            padding: 16px 8px !important;
         }}
         .ara-num {{
             text-align: right;
@@ -1490,7 +1691,7 @@ def gerar_mapa_interativo(
             position: fixed;
             bottom: 24px;
             right: 14px;
-            z-index: 9998;
+            z-index: 999;
             background-color: rgba(255, 255, 255, 0.95);
             border: 1px solid #d4d4d8;
             border-radius: 4px;
@@ -1498,6 +1699,7 @@ def gerar_mapa_interativo(
             box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
             width: 270px;
+            user-select: none;
         }}
         .ara-legend-title {{
             font-size: 11px;
@@ -1533,7 +1735,7 @@ def gerar_mapa_interativo(
                 top: auto;
                 left: 8px;
                 right: 8px;
-                bottom: 8px;
+                bottom: calc(8px + env(safe-area-inset-bottom, 0px));
                 width: auto;
                 max-width: none;
                 max-height: 48vh;
@@ -1559,6 +1761,9 @@ def gerar_mapa_interativo(
                 flex-wrap: wrap;
                 gap: 4px;
             }}
+            .ara-input, .ara-select {{
+                font-size: 16px;
+            }}
         }}
     </style>
 
@@ -1566,22 +1771,22 @@ def gerar_mapa_interativo(
         <div class="ara-header">
             <div>
                 <h1 class="ara-title">Araraquara (SP) — Eleição Presidencial 2026</h1>
-                <div class="ara-subtitle">Apuração por bairro ({len(gdf_final)} bairros • 66 locais) • Fonte: TSE / IBGE</div>
+                <div class="ara-subtitle">Apuração por bairro ({len(gdf_final)} bairros • {qtd_locais_total} locais) • Fonte: TSE / IBGE</div>
             </div>
-            <button class="ara-toggle-panel-btn" id="btnTogglePanel" onclick="togglePanelMinimize()">Minimizar</button>
+            <button class="ara-toggle-panel-btn" id="btnTogglePanel" type="button" onclick="togglePanelMinimize()">Minimizar</button>
         </div>
         <div class="ara-panel-body">
 
-        <div class="ara-tabs">
-            <button class="ara-tab-btn active" id="tab-t2" onclick="switchTurno('t2')">2º Turno</button>
-            <button class="ara-tab-btn" id="tab-t1" onclick="switchTurno('t1')">1º Turno</button>
-            <button class="ara-tab-btn" id="tab-virada" onclick="switchTurno('virada')">1º → 2º Turno</button>
+        <div class="ara-tabs" role="tablist">
+            <button class="ara-tab-btn active" id="tab-t2" type="button" onclick="switchTurno('t2')">2º Turno</button>
+            <button class="ara-tab-btn" id="tab-t1" type="button" onclick="switchTurno('t1')">1º Turno</button>
+            <button class="ara-tab-btn" id="tab-virada" type="button" onclick="switchTurno('virada')">1º → 2º Turno</button>
         </div>
 
         <div class="ara-summary">
             <div class="ara-round-header">
                 <strong id="araRoundTitle">2º Turno (25/10/2026)</strong>
-                <span id="araRoundSub">602 seções • 131.917 votos válidos</span>
+                <span id="araRoundSub">{subtitulo_t2}</span>
             </div>
 
             <table class="ara-summary-table">
@@ -1605,26 +1810,29 @@ def gerar_mapa_interativo(
 
             <div class="ara-diff-row">
                 <span id="araDiffLabel">Diferença (Lula − Flávio):</span>
-                <strong id="araDiffValue" style="color: #b2182b;">
+                <strong id="araDiffValue" style="color: {'#b2182b' if t2_dif_votos >= 0 else '#2166ac'};">
                     {dif_votos_fmt} votos ({'+' if t2_dif_perc >= 0 else ''}{t2_dif_perc:.2f} p.p.)
                 </strong>
             </div>
 
-            <div class="ara-outros-note" id="araOutrosBox">
-                <strong>Demais candidatos no 1º Turno (11.724 votos • 9,35%):</strong><br>
-                Augusto Cury (4.143) • Renan Santos (3.963) • Ronaldo Caiado (2.622) • Romeu Zema (570) • Outros (426)
+            <div class="ara-meta-row" id="araBrancosNulos">
+                <span>Brancos: {f"{t2_brancos:,}".replace(",", ".")}</span>
+                <span>Nulos: {f"{t2_nulos:,}".replace(",", ".")}</span>
             </div>
+
+            {bloco_outros_html}
         </div>
 
         <div class="ara-toolbar">
             <div>
                 Enquadrar:
-                <button class="ara-link-btn active" id="btnUrban" onclick="focusManchaUrbana()">Área urbana</button> |
-                <button class="ara-link-btn" id="btnFullMun" onclick="focusMunicipioCompleto()">Município</button>
+                <button class="ara-link-btn active" id="btnUrban" type="button" onclick="focusManchaUrbana()">Urbana</button> ·
+                <button class="ara-link-btn" id="btnFullMun" type="button" onclick="focusMunicipioCompleto()">Município</button> ·
+                <button class="ara-link-btn" id="btnStateSP" type="button" onclick="focusEstadoSP()">SP</button>
             </div>
             <div>
                 <label class="ara-checkbox-label">
-                    <input type="checkbox" id="chkEscolas" onchange="toggleEscolas()"> Locais (66)
+                    <input type="checkbox" id="chkEscolas" onchange="toggleEscolas()"> Locais ({qtd_locais_total})
                 </label>
                 <label class="ara-checkbox-label">
                     <input type="checkbox" id="chkLabels" onchange="toggleLabels()"> Rótulos
@@ -1633,11 +1841,14 @@ def gerar_mapa_interativo(
         </div>
 
         <div class="ara-filter-bar">
-            <input type="text" id="araSearchInput" class="ara-input" placeholder="Filtrar por bairro ou local..." oninput="renderBairrosList()">
-            <select id="araFilterSelect" class="ara-select" onchange="renderBairrosList()">
+            <div class="ara-search-box">
+                <input type="text" id="araSearchInput" class="ara-input" placeholder="Filtrar por bairro ou local..." autocomplete="off" oninput="onSearchInput()">
+                <button type="button" id="araClearSearch" class="ara-clear-btn" title="Limpar filtro" onclick="clearSearch()">×</button>
+            </div>
+            <select id="araFilterSelect" class="ara-select" aria-label="Filtrar por vencedor" onchange="renderBairrosList()">
                 <option value="all">Todos ({len(gdf_final)})</option>
-                <option value="lula">Maior votação: Lula</option>
-                <option value="flavio">Maior votação: Flávio</option>
+                <option value="lula">Vantagem Lula</option>
+                <option value="flavio">Vantagem Flávio</option>
             </select>
         </div>
 
@@ -1645,10 +1856,10 @@ def gerar_mapa_interativo(
             <table class="ara-data-table">
                 <thead>
                     <tr>
-                        <th>Bairro</th>
-                        <th class="ara-num">Lula</th>
-                        <th class="ara-num">Flávio</th>
-                        <th class="ara-num">Margem</th>
+                        <th onclick="setSort('nome')" id="th-nome">Bairro</th>
+                        <th class="ara-num" onclick="setSort('lula')" id="th-lula">Lula</th>
+                        <th class="ara-num" onclick="setSort('flavio')" id="th-flavio">Flávio</th>
+                        <th class="ara-num" onclick="setSort('margem')" id="th-margem">Margem ▾</th>
                     </tr>
                 </thead>
                 <tbody id="araBairrosList"></tbody>
@@ -1661,9 +1872,9 @@ def gerar_mapa_interativo(
         <div class="ara-legend-title" id="araLegendTitle">Diferença no 2º Turno (% Lula − % Flávio)</div>
         <div class="ara-legend-bar"></div>
         <div class="ara-legend-ticks">
-            <span id="araLegendMin">Flávio (-40 p.p.)</span>
+            <span id="araLegendMin">Flávio (-{lim_t2_int} p.p.)</span>
             <span>0</span>
-            <span id="araLegendMax">Lula (+40 p.p.)</span>
+            <span id="araLegendMax">Lula (+{lim_t2_int} p.p.)</span>
         </div>
     </div>
 
@@ -1671,9 +1882,33 @@ def gerar_mapa_interativo(
         const ARA_RESUMO = {resumo_municipal_json};
         const ARA_BAIRROS = {bairros_json};
         const ARA_ESCOLAS = {escolas_json};
+        const SP_BOUNDS = [[{SP_MIN_LAT}, {SP_MIN_LON}], [{SP_MAX_LAT}, {SP_MAX_LON}]];
+
+        const MAPA_BAIRRO_POR_NOME = Object.create(null);
+        ARA_BAIRROS.forEach(b => {{
+            b._search = normStr(b.nome + " " + (b.escolas || "") + " " + (b.zonas || ""));
+            MAPA_BAIRRO_POR_NOME[b.nome] = b;
+        }});
+
         let modoAtual = 't2';
+        let sortCol = 'margem';
+        let sortAsc = false;
+        let bairroSelecionado = null;
         let escolasLayer = null;
         let labelsLayer = null;
+
+        function normStr(s) {{
+            return String(s || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").toLowerCase();
+        }}
+
+        function escHtml(s) {{
+            return String(s || "")
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#39;");
+        }}
 
         function fmtInt(n, forceSign = false) {{
             const s = Math.abs(Math.round(n)).toString().replace(/\\B(?=(\\d{{3}})+(?!\\d))/g, ".");
@@ -1731,8 +1966,15 @@ def gerar_mapa_interativo(
                 const bottomPad = minimized ? 70 : Math.round(window.innerHeight * 0.48) + 16;
                 return {{ paddingTopLeft: [16, 64], paddingBottomRight: [16, bottomPad] }};
             }}
-            const leftPad = minimized ? 60 : 390;
+            const leftPad = minimized ? 60 : 400;
             return {{ paddingTopLeft: [leftPad, extraZoomMargin], paddingBottomRight: [extraZoomMargin, extraZoomMargin] }};
+        }}
+
+        function setActiveFocusBtn(idAtivo) {{
+            ["btnUrban", "btnFullMun", "btnStateSP"].forEach(id => {{
+                const el = document.getElementById(id);
+                if (el) el.classList.toggle("active", id === idAtivo);
+            }});
         }}
 
         function togglePanelMinimize() {{
@@ -1745,8 +1987,7 @@ def gerar_mapa_interativo(
         function focusManchaUrbana() {{
             const map = getMapInstance();
             if (!map) return;
-            document.getElementById("btnUrban").classList.add("active");
-            document.getElementById("btnFullMun").classList.remove("active");
+            setActiveFocusBtn("btnUrban");
             const pad = getFitPadding(20);
             map.flyToBounds([[-21.842, -48.215], [-21.720, -48.122]], {{
                 paddingTopLeft: pad.paddingTopLeft,
@@ -1758,14 +1999,76 @@ def gerar_mapa_interativo(
         function focusMunicipioCompleto() {{
             const map = getMapInstance();
             if (!map) return;
-            document.getElementById("btnFullMun").classList.add("active");
-            document.getElementById("btnUrban").classList.remove("active");
+            setActiveFocusBtn("btnFullMun");
             const pad = getFitPadding(20);
             map.flyToBounds([[-21.965, -48.305], [-21.555, -48.060]], {{
                 paddingTopLeft: pad.paddingTopLeft,
                 paddingBottomRight: pad.paddingBottomRight,
                 duration: 0.6
             }});
+        }}
+
+        function focusEstadoSP() {{
+            const map = getMapInstance();
+            if (!map) return;
+            setActiveFocusBtn("btnStateSP");
+            map.flyToBounds(SP_BOUNDS, {{ duration: 0.7 }});
+        }}
+
+        function getValorBairro(b, modo) {{
+            if (!b) return 0;
+            if (modo === "t1") return b.dif_perc_t1;
+            if (modo === "virada") return b.virada_perc;
+            return b.dif_perc_t2;
+        }}
+
+        function applyLayerStyle(layer, isHovered = false) {{
+            const props = layer.feature && layer.feature.properties ? layer.feature.properties : {{}};
+            const nome = props.Bairro_Label;
+            const b = MAPA_BAIRRO_POR_NOME[nome];
+            const info = ARA_RESUMO[modoAtual];
+            const val = b ? getValorBairro(b, modoAtual) : props.Diferenca_Percentual;
+            const isSel = (bairroSelecionado && bairroSelecionado === nome);
+
+            layer.setStyle({{
+                fillColor: getRdbuColor(val, info.limite_escala),
+                fillOpacity: isHovered ? 0.84 : (isSel ? 0.80 : 0.65),
+                color: isSel ? "#facc15" : "#ffffff",
+                weight: isHovered ? 2.5 : (isSel ? 2.4 : 1.1),
+                opacity: isHovered || isSel ? 1.0 : 0.85
+            }});
+        }}
+
+        function bindGeoJsonInteractions() {{
+            const gj = getGeoJsonInstance();
+            if (!gj) return;
+            gj.eachLayer(layer => {{
+                layer.on({{
+                    mouseover: function(e) {{
+                        applyLayerStyle(e.target, true);
+                        if (e.target.bringToFront) e.target.bringToFront();
+                    }},
+                    mouseout: function(e) {{
+                        applyLayerStyle(e.target, false);
+                    }},
+                    click: function(e) {{
+                        const props = e.target.feature && e.target.feature.properties ? e.target.feature.properties : {{}};
+                        if (props.Bairro_Label) {{
+                            bairroSelecionado = props.Bairro_Label;
+                            refreshAllPolygonStyles();
+                            renderBairrosList();
+                            const row = document.querySelector('#araBairrosList tr.selected');
+                            if (row) row.scrollIntoView({{ block: "nearest", behavior: "smooth" }});
+                        }}
+                    }}
+                }});
+            }});
+        }}
+
+        function refreshAllPolygonStyles() {{
+            const gj = getGeoJsonInstance();
+            if (!gj) return;
+            gj.eachLayer(layer => applyLayerStyle(layer, false));
         }}
 
         function switchTurno(modo) {{
@@ -1783,11 +2086,15 @@ def gerar_mapa_interativo(
                 document.getElementById("araLulaPct").textContent = (info.lula_perc >= 0 ? "+" : "") + info.lula_perc.toFixed(2) + " p.p.";
                 document.getElementById("araFlavioVotes").textContent = fmtInt(info.flavio_votos, true);
                 document.getElementById("araFlavioPct").textContent = (info.flavio_perc >= 0 ? "+" : "") + info.flavio_perc.toFixed(2) + " p.p.";
-                const somaCresc = Math.max(1, info.lula_votos + info.flavio_votos);
-                document.getElementById("araBarLula").style.width = ((info.lula_votos / somaCresc) * 100).toFixed(1) + "%";
+                const lPos = Math.max(0, info.lula_votos);
+                const fPos = Math.max(0, info.flavio_votos);
+                const somaCresc = Math.max(1, lPos + fPos);
+                document.getElementById("araBarLula").style.width = ((lPos / somaCresc) * 100).toFixed(1) + "%";
                 document.getElementById("araBarOutros").style.width = "0%";
-                document.getElementById("araBarFlavio").style.width = ((info.flavio_votos / somaCresc) * 100).toFixed(1) + "%";
+                document.getElementById("araBarFlavio").style.width = ((fPos / somaCresc) * 100).toFixed(1) + "%";
                 document.getElementById("araDiffLabel").textContent = "Saldo líquido (Lula − Flávio):";
+                document.getElementById("araBrancosNulos").innerHTML =
+                    `<span>Variação Brancos: ${{fmtInt(info.brancos, true)}}</span><span>Variação Nulos: ${{fmtInt(info.nulos, true)}}</span>`;
             }} else {{
                 document.getElementById("araLulaVotes").textContent = fmtInt(info.lula_votos);
                 document.getElementById("araLulaPct").textContent = info.lula_perc.toFixed(2) + "%";
@@ -1797,6 +2104,8 @@ def gerar_mapa_interativo(
                 document.getElementById("araBarOutros").style.width = info.outros_perc.toFixed(2) + "%";
                 document.getElementById("araBarFlavio").style.width = info.flavio_perc.toFixed(2) + "%";
                 document.getElementById("araDiffLabel").textContent = "Diferença (Lula − Flávio):";
+                document.getElementById("araBrancosNulos").innerHTML =
+                    `<span>Brancos: ${{fmtInt(info.brancos)}}</span><span>Nulos: ${{fmtInt(info.nulos)}}</span>`;
             }}
 
             const diffEl = document.getElementById("araDiffValue");
@@ -1806,29 +2115,10 @@ def gerar_mapa_interativo(
 
             document.getElementById("araOutrosBox").style.display = (modo === "t1") ? "block" : "none";
             document.getElementById("araLegendTitle").textContent = info.legenda_titulo;
-            document.getElementById("araLegendMin").textContent = "Flávio (-" + info.limite_escala + " p.p.)";
-            document.getElementById("araLegendMax").textContent = "Lula (+" + info.limite_escala + " p.p.)";
+            document.getElementById("araLegendMin").textContent = "Flávio (-" + Math.round(info.limite_escala) + " p.p.)";
+            document.getElementById("araLegendMax").textContent = "Lula (+" + Math.round(info.limite_escala) + " p.p.)";
 
-            const gj = getGeoJsonInstance();
-            if (gj) {{
-                const mapBairro = {{}};
-                ARA_BAIRROS.forEach(b => {{ mapBairro[b.nome] = b; }});
-                gj.eachLayer(layer => {{
-                    const props = layer.feature && layer.feature.properties ? layer.feature.properties : {{}};
-                    const b = mapBairro[props.Bairro_Label];
-                    let val = props.Diferenca_Percentual;
-                    if (b) {{
-                        val = (modo === "t1") ? b.dif_perc_t1 : ((modo === "virada") ? b.virada_perc : b.dif_perc_t2);
-                    }}
-                    layer.setStyle({{
-                        fillColor: getRdbuColor(val, info.limite_escala),
-                        fillOpacity: 0.65,
-                        color: "#ffffff",
-                        weight: 1.1
-                    }});
-                }});
-            }}
-
+            refreshAllPolygonStyles();
             if (document.getElementById("chkEscolas").checked) {{
                 renderEscolasLayer();
             }}
@@ -1859,16 +2149,16 @@ def gerar_mapa_interativo(
 
                 const popupHtml = `
                     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:11.5px;min-width:210px;color:#18181b;">
-                        <div style="font-weight:700;font-size:12px;">${{e.nome}}</div>
-                        <div style="color:#52525b;font-size:11px;margin-bottom:5px;">${{e.bairro}} • ${{e.zona}} (${{e.secoes}} seções)</div>
+                        <div style="font-weight:700;font-size:12px;">${{escHtml(e.nome)}}</div>
+                        <div style="color:#52525b;font-size:11px;margin-bottom:5px;">${{escHtml(e.bairro)}} • ${{escHtml(e.zona)}} (${{e.secoes}} seções)</div>
                         <div style="border-top:1px solid #e4e4e7;padding-top:4px;margin-top:4px;">
                             <strong>2º Turno:</strong> Lula ${{fmtInt(e.lula_t2)}} (${{e.perc_lula_t2.toFixed(1)}}%) × Flávio ${{fmtInt(e.flavio_t2)}} (${{e.perc_flavio_t2.toFixed(1)}}%)<br>
-                            <strong>1º Turno:</strong> Lula ${{fmtInt(e.lula_t1)}} (${{e.perc_lula_t1.toFixed(1)}}%) × Flávio ${{fmtInt(e.flavio_t1)}} (${{e.perc_flavio_t1.toFixed(1)}}%) • Outros ${{fmtInt(e.outros_t1)}}
+                            <strong>1º Turno:</strong> Lula ${{fmtInt(e.lula_t1)}} (${{e.perc_lula_t1.toFixed(1)}}%) × Flávio ${{fmtInt(e.flavio_t1)}} (${{e.perc_flavio_t1.toFixed(1)}}%) • Demais ${{fmtInt(e.outros_t1)}}
                         </div>
                     </div>
                 `;
                 marker.bindPopup(popupHtml);
-                marker.bindTooltip(e.nome + " (" + fmtInt(dv, true) + " votos)", {{ direction: "top" }});
+                marker.bindTooltip(escHtml(e.nome) + " (" + fmtInt(dv, true) + " votos)", {{ direction: "top" }});
                 escolasLayer.addLayer(marker);
             }});
             escolasLayer.addTo(map);
@@ -1893,9 +2183,12 @@ def gerar_mapa_interativo(
             if (document.getElementById("chkLabels").checked) {{
                 labelsLayer = L.layerGroup();
                 ARA_BAIRROS.forEach(b => {{
+                    const labelCurto = escHtml(
+                        b.nome.replace("JARDIM ", "JD. ").replace("PARQUE ", "PQ. ").replace("RESIDENCIAL ", "RES. ")
+                    );
                     const icon = L.divIcon({{
                         className: "ara-bairro-label-icon",
-                        html: b.nome.replace("JARDIM ", "JD. ").replace("PARQUE ", "PQ. ").replace("RESIDENCIAL ", "RES. "),
+                        html: labelCurto,
                         iconSize: [100, 14],
                         iconAnchor: [50, 7]
                     }});
@@ -1908,55 +2201,111 @@ def gerar_mapa_interativo(
         function zoomToBairro(nomeBairro) {{
             const map = getMapInstance();
             const gj = getGeoJsonInstance();
-            const b = ARA_BAIRROS.find(x => x.nome === nomeBairro);
+            const b = MAPA_BAIRRO_POR_NOME[nomeBairro];
             if (!map || !b) return;
+            bairroSelecionado = nomeBairro;
+            refreshAllPolygonStyles();
+            renderBairrosList();
+
             const pad = getFitPadding(40);
             map.flyToBounds(b.bbox, {{
                 paddingTopLeft: pad.paddingTopLeft,
                 paddingBottomRight: pad.paddingBottomRight,
                 maxZoom: 15,
-                duration: 0.6
+                duration: 0.55
             }});
             if (gj) {{
                 gj.eachLayer(layer => {{
                     const p = layer.feature && layer.feature.properties ? layer.feature.properties : {{}};
                     if (p.Bairro_Label === nomeBairro) {{
                         layer.openTooltip();
+                    }} else {{
+                        layer.closeTooltip();
                     }}
                 }});
             }}
         }}
 
+        function setSort(col) {{
+            if (sortCol === col) {{
+                sortAsc = !sortAsc;
+            }} else {{
+                sortCol = col;
+                sortAsc = (col === "nome");
+            }}
+            const labels = {{ nome: "Bairro", lula: "Lula", flavio: "Flávio", margem: "Margem" }};
+            Object.keys(labels).forEach(k => {{
+                const th = document.getElementById("th-" + k);
+                if (!th) return;
+                const arrow = (k === sortCol) ? (sortAsc ? " ▴" : " ▾") : "";
+                th.textContent = labels[k] + arrow;
+            }});
+            renderBairrosList();
+        }}
+
+        function onSearchInput() {{
+            const val = document.getElementById("araSearchInput").value || "";
+            document.getElementById("araClearSearch").style.display = val.length > 0 ? "block" : "none";
+            renderBairrosList();
+        }}
+
+        function clearSearch() {{
+            const input = document.getElementById("araSearchInput");
+            input.value = "";
+            document.getElementById("araClearSearch").style.display = "none";
+            renderBairrosList();
+            input.focus();
+        }}
+
         function renderBairrosList() {{
             const container = document.getElementById("araBairrosList");
-            const q = (document.getElementById("araSearchInput").value || "").toLowerCase();
+            const q = normStr(document.getElementById("araSearchInput").value || "");
             const filtro = document.getElementById("araFilterSelect").value;
 
             const lista = ARA_BAIRROS.filter(b => {{
-                const matchText = b.nome.toLowerCase().includes(q) || (b.escolas || "").toLowerCase().includes(q);
-                if (!matchText) return false;
+                if (q && !b._search.includes(q)) return false;
                 const dv = (modoAtual === "t1") ? b.dif_votos_t1 : ((modoAtual === "virada") ? b.virada_votos : b.dif_votos_t2);
                 if (filtro === "lula") return dv > 0;
                 if (filtro === "flavio") return dv < 0;
                 return true;
             }}).sort((a, b) => {{
-                const va = (modoAtual === "t1") ? a.dif_perc_t1 : ((modoAtual === "virada") ? a.virada_perc : a.dif_perc_t2);
-                const vb = (modoAtual === "t1") ? b.dif_perc_t1 : ((modoAtual === "virada") ? b.virada_perc : b.dif_perc_t2);
-                return vb - va;
+                let cmp = 0;
+                if (sortCol === "nome") {{
+                    cmp = a.nome.localeCompare(b.nome, "pt-BR");
+                }} else if (sortCol === "lula") {{
+                    const va = (modoAtual === "t1") ? a.lula_t1 : ((modoAtual === "virada") ? a.cresc_lula : a.lula_t2);
+                    const vb = (modoAtual === "t1") ? b.lula_t1 : ((modoAtual === "virada") ? b.cresc_lula : b.lula_t2);
+                    cmp = va - vb;
+                }} else if (sortCol === "flavio") {{
+                    const va = (modoAtual === "t1") ? a.flavio_t1 : ((modoAtual === "virada") ? a.cresc_flavio : a.flavio_t2);
+                    const vb = (modoAtual === "t1") ? b.flavio_t1 : ((modoAtual === "virada") ? b.cresc_flavio : b.flavio_t2);
+                    cmp = va - vb;
+                }} else {{
+                    const va = getValorBairro(a, modoAtual);
+                    const vb = getValorBairro(b, modoAtual);
+                    cmp = va - vb;
+                }}
+                return sortAsc ? cmp : -cmp;
             }});
+
+            if (lista.length === 0) {{
+                container.innerHTML = '<tr><td colspan="4" class="ara-empty-row">Nenhum bairro encontrado para o filtro.</td></tr>';
+                return;
+            }}
 
             container.innerHTML = lista.map(b => {{
                 const lulaV = (modoAtual === "t1") ? b.lula_t1 : ((modoAtual === "virada") ? b.cresc_lula : b.lula_t2);
                 const flavioV = (modoAtual === "t1") ? b.flavio_t1 : ((modoAtual === "virada") ? b.cresc_flavio : b.flavio_t2);
                 const dv = (modoAtual === "t1") ? b.dif_votos_t1 : ((modoAtual === "virada") ? b.virada_votos : b.dif_votos_t2);
-                const dp = (modoAtual === "t1") ? b.dif_perc_t1 : ((modoAtual === "virada") ? b.virada_perc : b.dif_perc_t2);
-                const cor = dv >= 0 ? "#b2182b" : "#2166ac";
-                const sDp = dp >= 0 ? "+" : "";
-                const nomeEsc = b.nome.replace(/'/g, "\\'");
+                const dp = getValorBairro(b, modoAtual);
+                const cor = dv > 0 ? "#b2182b" : (dv < 0 ? "#2166ac" : "#52525b");
+                const sDp = dp > 0 ? "+" : "";
+                const clsSel = (bairroSelecionado === b.nome) ? ' class="selected"' : "";
+                const nomeSafe = escHtml(b.nome);
 
                 return `
-                    <tr onclick="zoomToBairro('${{nomeEsc}}')">
-                        <td style="max-width:145px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${{b.nome}}">${{b.nome}}</td>
+                    <tr${{clsSel}} data-bairro="${{nomeSafe}}">
+                        <td style="max-width:145px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${{nomeSafe}}">${{nomeSafe}}</td>
                         <td class="ara-num">${{fmtInt(lulaV, modoAtual === 'virada')}}</td>
                         <td class="ara-num">${{fmtInt(flavioV, modoAtual === 'virada')}}</td>
                         <td class="ara-num" style="color:${{cor}};font-weight:600;">${{sDp}}${{dp.toFixed(1)}} p.p.</td>
@@ -1965,16 +2314,53 @@ def gerar_mapa_interativo(
             }}).join("");
         }}
 
+        function initStateBoundsLock() {{
+            const map = getMapInstance();
+            if (!map) return;
+            const boundsSP = L.latLngBounds(SP_BOUNDS);
+            map.setMaxBounds(boundsSP);
+            map.options.maxBoundsViscosity = 1.0;
+            map.setMinZoom({MIN_ZOOM_SP});
+            map.setMaxZoom({MAX_ZOOM_MAPA});
+        }}
+
+        document.addEventListener("DOMContentLoaded", function() {{
+            const tbody = document.getElementById("araBairrosList");
+            if (tbody) {{
+                tbody.addEventListener("click", function(ev) {{
+                    const tr = ev.target.closest("tr[data-bairro]");
+                    if (tr) {{
+                        zoomToBairro(tr.getAttribute("data-bairro"));
+                    }}
+                }});
+            }}
+            document.addEventListener("keydown", function(ev) {{
+                if (ev.key === "Escape") {{
+                    bairroSelecionado = null;
+                    refreshAllPolygonStyles();
+                    renderBairrosList();
+                }}
+            }});
+        }});
+
         window.addEventListener("load", function() {{
+            initStateBoundsLock();
+            bindGeoJsonInteractions();
             renderBairrosList();
-            setTimeout(focusManchaUrbana, 250);
+            setTimeout(focusManchaUrbana, 200);
         }});
     </script>
     """
     mapa.get_root().html.add_child(folium.Element(dashboard_html))
 
-    mapa.save(str(caminho_saida_html))
-    logger.info("Mapa interativo exportado com sucesso para: %s", caminho_saida_html)
+    html_bruto = mapa.get_root().render()
+    html_otimizado = _otimizar_html_para_producao(html_bruto)
+    caminho_saida_html.write_text(html_otimizado, encoding="utf-8")
+    logger.info(
+        "Mapa interativo otimizado salvo em: %s (%.1f KB)",
+        caminho_saida_html,
+        caminho_saida_html.stat().st_size / 1024.0,
+    )
     return caminho_saida_html
 
 
@@ -2019,7 +2405,7 @@ def exportar_resumo_csv(
 
 
 # ==============================================================================
-# 6. PONTO DE ENTRADA (ORQUESTRAÇÃO DO PIPELINE E CLI)
+# 6. PONTO DE ENTRADA (ORQUESTRAÇÃO DO PIPELINE E BUILD DE HOSPEDAGEM)
 # ==============================================================================
 def executar_pipeline(
     caminho_votacao: Path = ARQUIVO_VOTACAO,
@@ -2027,8 +2413,9 @@ def executar_pipeline(
     caminho_malha: Optional[Path] = None,
     caminho_saida_html: Path = ARQUIVO_SAIDA_HTML,
     caminho_saida_csv: Path = ARQUIVO_SAIDA_CSV,
+    gerar_index_hospedagem: Optional[bool] = None,
 ) -> gpd.GeoDataFrame:
-    """Executa todas as etapas do pipeline de ponta a ponta."""
+    """Executa todas as etapas do pipeline e sincroniza index.html para hospedagem."""
     if caminho_malha is not None:
         if not caminho_malha.exists():
             raise FileNotFoundError(f"Malha geográfica informada não encontrada: {caminho_malha}")
@@ -2044,9 +2431,26 @@ def executar_pipeline(
     df_secoes = processar_votos_secao(caminho_votacao)
     df_bairros = cruzar_votos_com_locais(df_secoes, caminho_locais)
     escolas_lista = agregar_locais_votacao(df_secoes, caminho_locais)
+    resumo_outros = extrair_resumo_outros_t1(caminho_votacao)
     gdf_final = unir_dados_malha_geografica(df_bairros, malha_ativa)
-    gerar_mapa_interativo(gdf_final, caminho_saida_html, escolas_lista=escolas_lista)
+
+    gerar_mapa_interativo(
+        gdf_final,
+        caminho_saida_html,
+        escolas_lista=escolas_lista,
+        resumo_outros_t1=resumo_outros,
+    )
     exportar_resumo_csv(gdf_final, caminho_saida_csv)
+
+    # Quando executado para o destino padrão do projeto, gera também index.html na raiz
+    # para publicação imediata em GitHub Pages, Vercel, Netlify ou Cloudflare Pages.
+    if gerar_index_hospedagem is None:
+        gerar_index_hospedagem = (caminho_saida_html.resolve() == ARQUIVO_SAIDA_HTML.resolve())
+
+    if gerar_index_hospedagem and caminho_saida_html.resolve() != ARQUIVO_INDEX_HTML.resolve():
+        shutil.copyfile(caminho_saida_html, ARQUIVO_INDEX_HTML)
+        logger.info("Arquivo de entrada para hospedagem atualizado: %s", ARQUIVO_INDEX_HTML)
+
     return gdf_final
 
 

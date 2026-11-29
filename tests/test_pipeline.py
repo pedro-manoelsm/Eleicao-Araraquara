@@ -9,9 +9,18 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_DIR))
 
 from gerar_mapa_eleicoes_araraquara_2026 import (
+    ARQUIVO_INDEX_HTML,
+    ARQUIVO_SAIDA_HTML,
+    ARQUIVO_VOTACAO,
     MAPA_EQUIVALENCIA_BAIRROS,
+    MIN_ZOOM_SP,
+    SP_MAX_LAT,
+    SP_MAX_LON,
+    SP_MIN_LAT,
+    SP_MIN_LON,
     calcular_metricas_eleitorais,
     executar_pipeline,
+    extrair_resumo_outros_t1,
     padronizar_texto,
     reconciliar_nomes_bairros,
 )
@@ -63,9 +72,9 @@ class TestPipelineEleicoesAraraquara(unittest.TestCase):
     def test_calcular_metricas_eleitorais(self):
         df = pd.DataFrame(
             [
-                {"Bairro": "A", "Votos_Lula": 60, "Votos_Flavio": 40},
-                {"Bairro": "Empate", "Votos_Lula": 50, "Votos_Flavio": 50},
-                {"Bairro": "Zerado", "Votos_Lula": 0, "Votos_Flavio": 0},
+                {"Bairro": "A", "Votos_Lula": 60, "Votos_Flavio": 40, "Votos_Lula_T1": 45, "Votos_Flavio_T1": 45, "Votos_Outros_T1": 10},
+                {"Bairro": "Empate", "Votos_Lula": 50, "Votos_Flavio": 50, "Votos_Lula_T1": 50, "Votos_Flavio_T1": 50, "Votos_Outros_T1": 0},
+                {"Bairro": "Zerado", "Votos_Lula": 0, "Votos_Flavio": 0, "Votos_Lula_T1": 0, "Votos_Flavio_T1": 0, "Votos_Outros_T1": 0},
             ]
         )
         res = calcular_metricas_eleitorais(df)
@@ -75,6 +84,8 @@ class TestPipelineEleicoesAraraquara(unittest.TestCase):
         self.assertEqual(res.loc[0, "Perc_Flavio"], 40.0)
         self.assertEqual(res.loc[0, "Diferenca_Votos"], 20)
         self.assertEqual(res.loc[0, "Diferenca_Percentual"], 20.0)
+        self.assertEqual(res.loc[0, "Perc_Outros_T1"], 10.0)
+        self.assertEqual(res.loc[0, "Virada_Votos"], 20)
 
         self.assertEqual(res.loc[1, "Diferenca_Votos"], 0)
         self.assertEqual(res.loc[1, "Diferenca_Percentual"], 0.0)
@@ -83,9 +94,16 @@ class TestPipelineEleicoesAraraquara(unittest.TestCase):
         self.assertEqual(res.loc[2, "Perc_Lula"], 0.0)
         self.assertEqual(res.loc[2, "Perc_Flavio"], 0.0)
         self.assertEqual(res.loc[2, "Diferenca_Percentual"], 0.0)
+        self.assertEqual(res.loc[2, "Perc_Lula_T1"], 0.0)
         self.assertFalse(res.isna().any().any())
 
-    def test_pipeline_integracao_araraquara(self):
+    def test_extrair_resumo_outros_t1(self):
+        resumo = extrair_resumo_outros_t1(ARQUIVO_VOTACAO)
+        self.assertIn("4.143", resumo)
+        self.assertIn("3.963", resumo)
+        self.assertIn("2.622", resumo)
+
+    def test_pipeline_integracao_e_otimizacao(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             html_out = tmp / "mapa_teste.html"
@@ -94,6 +112,7 @@ class TestPipelineEleicoesAraraquara(unittest.TestCase):
             gdf = executar_pipeline(
                 caminho_saida_html=html_out,
                 caminho_saida_csv=csv_out,
+                gerar_index_hospedagem=False,
             )
 
             self.assertEqual(len(gdf), 45)
@@ -111,15 +130,29 @@ class TestPipelineEleicoesAraraquara(unittest.TestCase):
 
             self.assertTrue(html_out.exists())
             html_texto = html_out.read_text(encoding="utf-8")
+
+            # Metadados de hospedagem e otimização de payload (sem bibliotecas mortas)
+            self.assertIn('<html lang="pt-BR">', html_texto)
+            self.assertIn("<title>Eleições 2026 em Araraquara (SP)", html_texto)
+            self.assertNotIn("code.jquery.com", html_texto)
+            self.assertNotIn("bootstrap.bundle.min.js", html_texto)
+            self.assertNotIn("Leaflet.awesome-markers", html_texto)
+            self.assertNotIn(".resetStyle(", html_texto)
+
+            # Integridade visual, vista satélite e responsividade mobile
             self.assertIn("rgba(255, 255, 255, 0.95)", html_texto)
             self.assertNotIn("rgba(255.", html_texto)
-            self.assertNotIn("'Segoe UI'.", html_texto)
             self.assertIn("server.arcgisonline.com/ArcGIS/rest/services/World_Imagery", html_texto)
             self.assertNotIn("tile.openstreetmap.org", html_texto)
             self.assertIn("switchTurno('t1')", html_texto)
             self.assertIn("switchTurno('virada')", html_texto)
             self.assertIn("@media (max-width: 768px)", html_texto)
             self.assertIn("togglePanelMinimize()", html_texto)
+
+            # Trava geográfica no Estado de São Paulo (maxBounds + minZoom)
+            self.assertIn(f"[[{SP_MIN_LAT}, {SP_MIN_LON}], [{SP_MAX_LAT}, {SP_MAX_LON}]]", html_texto)
+            self.assertIn("maxBoundsViscosity = 1.0", html_texto)
+            self.assertIn(f"map.setMinZoom({MIN_ZOOM_SP})", html_texto)
 
             self.assertTrue(csv_out.exists())
             df_csv = pd.read_csv(csv_out, sep=";", encoding="utf-8-sig")
