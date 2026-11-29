@@ -1,0 +1,7 @@
+pandas
+geopandas
+folium
+branca
+shapely
+scipy
+requests
